@@ -520,6 +520,7 @@ static void app_main(void)
     fm1_irq_enable_all();
     BOOT_MARK(5);
     trace.phase = PH_LOOP;
+    uint32_t led_t = 0, led_all = 0, led_link = 0;
     for (;;) {
         uint32_t now = ms;
         loop_beat = now;
@@ -552,6 +553,17 @@ static void app_main(void)
             command(c);
         }
         midi_drain();
+        if (now - led_t >= 20u) {     /* the nanoKONTROL2's lights, out on channel 3 (all again every 2 s, and on a new link) */
+            uint8_t cc, val;
+            led_t = now;
+            if (midi_out_link() != led_link || now - led_all >= 2000u) {
+                led_link = midi_out_link();
+                led_all = now;
+                app_led_refresh();
+            }
+            while (midi_out_room() > 4u && app_led_next(&cc, &val))
+                midi_out_try(0x0Bu | 0xB2u << 8 | (uint32_t)cc << 16 | (uint32_t)val << 24);
+        }
         if (PENDEL_PA_VOL && now - last_vol >= 20u) {  /* PA10: 0..1023 -> 0..32767, a little dead band at both ends */
             int32_t v = fm1_adc_read(2);
             last_vol = now;

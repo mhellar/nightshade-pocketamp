@@ -45,6 +45,10 @@ void app_knob(int32_t detents, uint32_t now_ms);   /* the PARAM knob turned: det
                                                     * would, faster turns taking bigger steps (Felucca's KNOB ACCEL) */
 void app_power(int32_t level, int usb);            /* the battery for the header: level 0..3 (-1 unknown), USB power */         /* the volume buttons: the master level one step up (+1) or down (-1) */
 void app_frame(uint32_t now_ms);
+/* the nanoKONTROL2's lights (they mirror what is on): the next one that changed, as a CC number and 0 / 127, to send
+ * on channel 3 (the bridge passes it on); 0 when all are as sent. app_led_refresh: send them all again */
+int app_led_next(uint8_t *cc, uint8_t *val);
+void app_led_refresh(void);
 const ui_model_t *app_model(void);
 
 #endif

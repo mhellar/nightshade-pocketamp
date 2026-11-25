@@ -1008,6 +1008,7 @@ static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
 static uint8_t nano_jog;                              /* 1: << held, 2: >> held */
 static uint8_t slot_last[NSLOT];                      /* the type an EFX slot had before S turned it off */
 static uint8_t amp_last = PD_AMP_CLEAN;
+static uint32_t nano_held[2];                         /* a bit per button CC 32 .. 95, held now */
 
 static void nano_slot_type(unsigned i, int dir)       /* the next / previous effect that fits in the arena */
 {
@@ -1026,6 +1027,9 @@ static int nano_midi(uint8_t st, uint8_t d1, uint8_t d2)
     int32_t v = (int32_t)d2 * PD_PARAM_MAX / 127;
     unsigned c = d1 & 7u, grp = d1 & ~7u;
     int on = d2 >= 64;
+    if (d1 >= 32 && d1 < 96)                                              /* a button: held, for its light */
+        nano_held[(d1 - 32u) >> 5] = on ? nano_held[(d1 - 32u) >> 5] | 1u << (d1 & 31u)
+                                        : nano_held[(d1 - 32u) >> 5] & ~(1u << (d1 & 31u));
     void *dk = eng.deck.state;
     if (d1 < 24 || (d1 >= 32 && d1 < 40) || (d1 >= 48 && d1 < 56) || (d1 >= 64 && d1 < 72)) {
         if (c < NSLOT) {                                                  /* EFX1..3 */
@@ -1144,6 +1148,69 @@ static void nano_tick(void)
     if (nano_jog && deck_ready())
         pd_deck_jog(eng.deck.state, nano_jog == 2 ? 1 : -1);
 }
+
+/* the lights: S M R and the transport, what is on lit; a button that acts on the press lit while held */
+static const uint8_t NANO_LEDS[] = { 32, 33, 34, 35, 36, 37, 38, 39, 48, 49, 50, 51, 52, 53, 54, 55,
+                                     64, 65, 66, 67, 68, 69, 70, 71, 41, 42, 43, 44, 45, 46 };
+#define NLEDS (sizeof NANO_LEDS)
+static uint32_t led_sent, led_known;                  /* a bit per NANO_LEDS: its light as sent; sent at all */
+
+static int nano_led(unsigned cc)
+{
+    int ls = pd_looper_state(eng.looper.state);
+    int held = (nano_held[(cc - 32u) >> 5] >> (cc & 31u)) & 1u;
+    unsigned c = cc & 7u, grp = cc & ~7u;
+    if (cc >= 41 && cc <= 46) {
+        switch (cc) {
+        case 45: return ls == PD_LOOP_RECORD || ls == PD_LOOP_OVERDUB;                 /* REC */
+        case 41: return ls == PD_LOOP_PLAY || ls == PD_LOOP_OVERDUB;                   /* PLAY */
+        case 42: return ls == PD_LOOP_STOP;                                            /* STOP */
+        case 46: return midi_drop;                                                     /* CYCLE: DROP FREE */
+        default: return held;                                                          /* << >> */
+        }
+    }
+    if (c < NSLOT)
+        return grp == 32 ? slot_kind[c] != SK_OFF : held;
+    if (c == 3)
+        return grp == 32 ? amp_model() != PD_AMP_OFF : held;
+    if (c == 4) {
+        if (grp == 32)
+            return ls == PD_LOOP_RECORD || ls == PD_LOOP_OVERDUB;
+        if (grp == 48)
+            return ls == PD_LOOP_STOP;
+        return held;
+    }
+    if (c == 6 && grp == 64)
+        return midi_ham;                                                               /* HAMSTER */
+    if (c == 7 && eng.punch.dsp) {
+        if (grp == 32)
+            return ui.page == P_PUNCH;
+        if (grp == 48)
+            return midi_punch_last >= 0 && pd_punch_is_latched(eng.punch.state, (unsigned)midi_punch_last);
+        for (unsigned f = 0; f < PD_PUNCH_FX; f++)                                      /* R: anything latched */
+            if (pd_punch_is_latched(eng.punch.state, f))
+                return 1;
+        return 0;
+    }
+    return held;                                     /* the deck's hands (scratch, freeze, cut) and the momentary ones */
+}
+
+int app_led_next(uint8_t *cc, uint8_t *val)
+{
+    for (unsigned i = 0; i < NLEDS; i++) {
+        uint32_t b = 1u << i, v = nano_led(NANO_LEDS[i]) ? b : 0u;
+        if (!(led_known & b) || (led_sent & b) != v) {
+            led_known |= b;
+            led_sent = (led_sent & ~b) | v;
+            *cc = NANO_LEDS[i];
+            *val = v ? 127u : 0u;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void app_led_refresh(void) { led_known = 0; }
 
 void app_midi(uint8_t st, uint8_t d1, uint8_t d2)
 {
