@@ -8,7 +8,7 @@
 #include "pd_dsp.h"
 
 #ifndef PD_LOOPER_SECONDS
-#define PD_LOOPER_SECONDS 9    /* 9 s at 44.1 kHz is 205 KB of the pool */
+#define PD_LOOPER_SECONDS 7    /* 7 s at 44.1 kHz is 159 KB of the pool (9 s before PUNCH took ~140 KB) */
 #endif
 #define PD_LOOPER_BLOCK 256    /* samples a block: each has its own ADPCM state and peak */
 #define PD_LOOPER_FADE 64      /* samples faded at the loop's ends and when playback starts or stops */

@@ -20,6 +20,7 @@
 #include "pd_looper.h"
 #include "pd_metro.h"
 #include "pd_modules.h"
+#include "pd_punch.h"
 #include "pd_rack.h"
 #include "pd_tuner.h"
 #include "ui_icons.h"
@@ -133,7 +134,7 @@ static unit_t spare[PD_RACK_SLOTS * 2];   /* effects no slot holds, kept for reu
 static unsigned nspare;
 static ui_model_t mdl;
 
-enum { P_HOME, P_SOURCE, P_FXEDIT, P_MENU, P_METRO, P_TUNER, P_COUNT };
+enum { P_HOME, P_SOURCE, P_FXEDIT, P_MENU, P_METRO, P_TUNER, P_PUNCH, P_COUNT };
 
 /* the three EFX slots: the rack's slots 0..2, always there; an OFF slot is bypassed (its last effect kept) */
 #define NSLOT 3u
@@ -388,7 +389,7 @@ static void format(char *d, const param_t *p, int32_t v)
 static unit_t *src_unit(void) { return eng.source == PD_SRC_INPUT ? &input_u : &synth_u; }
 
 /* MENU (HOME held): the settings, a list like Felucca's: the knob sets the selected row's value, live */
-enum { MR_IN_GAIN, MR_IN_GATE, MR_IN_LOWCUT, MR_COLOR, MR_MASTER, MR_TAPE, MR_TEMPO, MR_METRO, MR_TUNER, MR_VERSION, MR_CPU,
+enum { MR_IN_GAIN, MR_IN_GATE, MR_IN_LOWCUT, MR_COLOR, MR_MASTER, MR_TAPE, MR_TEMPO, MR_METRO, MR_TUNER, MR_PUNCH, MR_VERSION, MR_CPU,
        MENU_ROWS };
 /* METRONOME: the click, the tempo, the beats in a bar, the accent on the first, the click's level */
 enum { MT_CLICK, MT_TEMPO, MT_BEATS, MT_ACCENT, MT_LEVEL, METRO_ROWS };
@@ -407,6 +408,7 @@ static unsigned page_rows(void)
         return slot_kind[ui.edit] == SK_OFF ? 1u : 2u + KINDS[slot_kind[ui.edit]].np;   /* TYPE, MIX, params */
     case P_MENU: return MENU_ROWS;
     case P_METRO: return METRO_ROWS;
+    case P_PUNCH: return eng.punch.dsp ? PD_PUNCH_FX : 0u;
     default: return 0;
     }
 }
@@ -465,7 +467,7 @@ static void adjust(int dir, int big)
             tape_level_add(dir * step);
         return;
     case P_MENU:
-        if (r <= MR_IN_LOWCUT) {
+        if (r >= MR_IN_GAIN && r <= MR_IN_LOWCUT) {
             u = &input_u;
             pi = r - MR_IN_GAIN;
             break;
@@ -494,6 +496,10 @@ static void adjust(int dir, int big)
             metro.accent = dir > 0;
         else if (r == MT_LEVEL)
             metro.level = pd_clamp(metro.level + dir * step, 0, 32767);
+        return;
+    case P_PUNCH:                                        /* the selected effect's amount (held or not) */
+        if (eng.punch.dsp)
+            pd_punch_amount(eng.punch.state, r, pd_punch_get_amount(eng.punch.state, r) + dir * step);
         return;
     case P_SOURCE:
         if (SRC_ROW && !r) {
@@ -607,8 +613,10 @@ static void select_tap(void)
         break;
     case P_FXEDIT:
         break;
-    case P_MENU:                                         /* the push opens METRONOME, the TUNER */
-        if (r == MR_METRO)
+    case P_MENU:                                         /* the push opens PUNCH, METRONOME, the TUNER */
+        if (r == MR_PUNCH && eng.punch.dsp)
+            go(P_PUNCH);
+        else if (r == MR_METRO)
             go(P_METRO);
         else if (r == MR_TUNER) {
             tuner_back = P_MENU;
@@ -669,6 +677,7 @@ static struct {
     uint8_t home_held;
     uint32_t stop_t0;                     /* STOP: when it went down; whether it stopped the tape, or its hold cleared it */
     uint8_t stop_acted, stop_held;
+    int8_t punch_fx;                      /* PUNCH: the effect the push holds in (-1: none) */
 } k;
 
 static int on_deck(void) { return ui.page == P_HOME && ui.home_focus == TAPE_FOCUS && deck_ready(); }
@@ -723,6 +732,25 @@ void app_keys(uint8_t down, uint32_t now)
             k.used |= APP_K_L | APP_K_R;
             continue;
         }
+        if (ui.page == P_PUNCH && eng.punch.dsp) {           /* PUNCH: the push holds the effect in; with it held,
+                                                              * LEFT / RIGHT latch it; LEFT + RIGHT let go of all */
+            if ((b == APP_K_UP || b == APP_K_DN) && (down & APP_K_UP) && (down & APP_K_DN)) {
+                pd_punch_unlatch_all(eng.punch.state);
+                k.used |= APP_K_UP | APP_K_DN;
+                continue;
+            }
+            if ((b == APP_K_UP || b == APP_K_DN) && k.punch_fx >= 0) {
+                unsigned f = (unsigned)k.punch_fx;
+                pd_punch_latch(eng.punch.state, f, !pd_punch_is_latched(eng.punch.state, f));
+                k.used |= b;
+                continue;
+            }
+            if (b == APP_K_SEL) {
+                k.punch_fx = (int8_t)ui.row[P_PUNCH];
+                pd_punch_hold(eng.punch.state, (unsigned)k.punch_fx, PD_PH_UNIT, 1);
+                continue;
+            }
+        }
         k.tape_keys &= (uint8_t)~b;
         if (b == APP_K_SEL && !(k.down & ~b) && ui.page == P_HOME && ui.home_focus == TAPE_FOCUS)
             k.tape_keys |= b;
@@ -775,6 +803,11 @@ void app_keys(uint8_t down, uint32_t now)
         uint8_t b = (uint8_t)(1u << i);
         if (!(released & b))
             continue;
+        if (b == APP_K_SEL && k.punch_fx >= 0) {
+            pd_punch_hold(eng.punch.state, (unsigned)k.punch_fx, PD_PH_UNIT, 0);
+            k.punch_fx = -1;
+            continue;
+        }
         if (k.tape_keys & b) {
             if (k.loop_acted == 2)
                 pd_deck_scratch(eng.deck.state, 0);
@@ -906,8 +939,44 @@ static void deck_midi(uint8_t st, uint8_t d1, uint8_t d2)
         eng.deck.dsp->set_param(dk, PD_DECK_DROP, (midi_drop ^= 1u) ? PD_PARAM_MAX : 0);
 }
 
+/* PUNCH from MIDI: channel 2 from any page, or any channel while the PUNCH page is open (the deck has the rest).
+ * Notes 36 .. 71 hold effects 0 .. 35 (TIME, TONE, SPACE: an MPC's pad banks A B C laid out from 36), 72 lets go of
+ * everything latched; CC 20 the amount of the pad played last (absolute), CC 21 the selected effect's */
+static int8_t midi_punch_last = -1;
+
+static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
+{
+    unsigned type = st & 0xF0u;
+    if (!eng.punch.dsp || ((st & 0x0Fu) != 1u && ui.page != P_PUNCH))
+        return 0;
+    int on = type == 0x90u && d2, off = type == 0x80u || (type == 0x90u && !d2);
+    if (type == 0xB0u && (d1 == 20 || d1 == 21)) {
+        int f = d1 == 20 ? midi_punch_last : (int)ui.row[P_PUNCH];
+        if (f >= 0)
+            pd_punch_amount(eng.punch.state, (unsigned)f, (int32_t)d2 * PD_PARAM_MAX / 127);
+        return 1;
+    }
+    if ((on || off) && d1 >= 36 && d1 < 36 + PD_PUNCH_FX) {
+        unsigned f = d1 - 36u;
+        pd_punch_hold(eng.punch.state, f, PD_PH_MIDI, on);
+        if (on) {
+            midi_punch_last = (int8_t)f;
+            if (ui.page == P_PUNCH && k.punch_fx < 0)
+                ui.row[P_PUNCH] = (uint8_t)f;            /* the screen follows the pads */
+        }
+        return 1;
+    }
+    if (on && d1 == 36 + PD_PUNCH_FX) {
+        pd_punch_unlatch_all(eng.punch.state);
+        return 1;
+    }
+    return ui.page == P_PUNCH;                           /* on the page, the deck hears none of it */
+}
+
 void app_midi(uint8_t st, uint8_t d1, uint8_t d2)
 {
+    if (punch_midi(st, d1, d2))
+        return;
     if (!APP_SOURCE_SELECT) {
         deck_midi(st, d1, d2);                   /* no synthesizer to play: the notes play the deck */
         return;
@@ -1231,9 +1300,9 @@ static void fill_page(void)
     }
     case P_MENU: {
         static const char *const NAMES[MENU_ROWS] = { "INPUT GAIN", "GATE", "LOW CUT", "COLOR", "MASTER", "TAPE LEVEL",
-                                                      "TEMPO", "METRONOME", "TUNER", "VERSION", "CPU" };
+                                                      "TEMPO", "METRONOME", "TUNER", "PUNCH", "VERSION", "CPU" };
         static const uint8_t ICONS[MENU_ROWS] = { IC_AMP, IC_GATE, IC_LOWCUT, IC_COLOR, IC_SPEAKER, IC_LOOP, IC_TIME,
-                                                  IC_METRO, IC_TUNE, IC_INFO, IC_INFO };
+                                                  IC_METRO, IC_TUNE, IC_FX, IC_INFO, IC_INFO };
         mdl.title = "MENU";
         mdl.title_icon = IC_MENU + 1u;
         for (r = 0; r < MENU_ROWS; r++)
@@ -1252,10 +1321,11 @@ static void fill_page(void)
         put_s(mdl.rows[MR_METRO].value, OFF_ON[metro.on]);
         mdl.rows[MR_METRO].kind = UI_ROW_SWITCH;
         put_s(mdl.rows[MR_TUNER].value, "OPEN");
+        put_s(mdl.rows[MR_PUNCH].value, eng.punch.dsp ? "OPEN" : "NO ROOM");
         put_s(mdl.rows[MR_VERSION].value, PENDEL_VERSION);
         put_s(put_u(mdl.rows[MR_CPU].value, mdl.cpu_pct), "%");
         n = MENU_ROWS;
-        if (ui.row[P_MENU] == MR_METRO || ui.row[P_MENU] == MR_TUNER)
+        if (ui.row[P_MENU] == MR_METRO || ui.row[P_MENU] == MR_TUNER || ui.row[P_MENU] == MR_PUNCH)
             hints(UI_KEY_HOME, "CLOSE", UI_KEY_UPDN, "ROW", UI_KEY_SEL, "OPEN");
         else
             hints(UI_KEY_HOME, "CLOSE", UI_KEY_UPDN, "ROW", UI_KEY_LR, "VALUE");
@@ -1284,6 +1354,37 @@ static void fill_page(void)
         mdl.g[4] = metro.accent;
         hints(UI_KEY_HOME, "BACK", UI_KEY_UPDN, "ROW", UI_KEY_LR, "VALUE");
         break;
+    }
+    case P_PUNCH: {                                      /* the selected effect's bank: twelve rows, the ones in lit */
+        static const char *const TITLES[PD_PUNCH_BANKS] = { "PUNCH TIME", "PUNCH TONE", "PUNCH SPACE" };
+        static const uint8_t BICON[PD_PUNCH_BANKS] = { IC_TIME, IC_FILTER, IC_ROOM };
+        unsigned sel = ui.row[P_PUNCH], bank = sel / PD_PUNCH_BANK, held = k.punch_fx >= 0;
+        mdl.title = TITLES[bank];
+        mdl.title_icon = (uint8_t)(BICON[bank] + 1u);
+        for (r = 0; r < PD_PUNCH_BANK; r++) {
+            unsigned f = bank * PD_PUNCH_BANK + r;
+            int32_t v = pd_punch_get_amount(eng.punch.state, f);
+            char *d;
+            row(&mdl.rows[r], PD_PUNCH_NAME[f], 0, v, 0);
+            d = mdl.rows[r].value;
+            if (pd_punch_is_latched(eng.punch.state, f))
+                d = put_s(d, "L ");                      /* latched */
+            else if (pd_punch_is_on(eng.punch.state, f))
+                d = put_s(d, "IN ");                     /* held (the push or a pad) */
+            pd_punch_value_text(f, v, d);
+            mdl.rows[r].dim = (uint8_t)!pd_punch_is_on(eng.punch.state, f);
+        }
+        n = PD_PUNCH_BANK;
+        mdl.graph = UI_G_SCOPE;                          /* the output, live (g0: no gate line) */
+        mdl.g[0] = 0;
+        mdl.page = UI_PAGE_LIST;
+        mdl.focus = (uint8_t)(sel % PD_PUNCH_BANK);
+        mdl.nrows = (uint8_t)n;
+        if (held)
+            hints(UI_KEY_UPDN, "LATCH", UI_KEY_LR, PD_PUNCH_KNOB[sel], UI_KEY_HOME, "HOME");
+        else
+            hints(UI_KEY_SEL, "PUNCH", UI_KEY_UPDN, "FX", UI_KEY_LR, PD_PUNCH_KNOB[sel]);
+        return;
     }
     case P_TUNER:                                        /* its own screen: the note, the cents */
         mdl.page = UI_PAGE_TUNER;
@@ -1437,11 +1538,16 @@ void app_init(uint32_t palette)
     if (!APP_SOURCE_SELECT)
         pd_engine_select(&eng, PD_SRC_INPUT);
     fx_add(K_DRIVE);                                     /* EFX1 DRIVE, EFX2 DELAY, EFX3 OFF (a GAIN, bypassed) */
+#if APP_SKRATCH_CLEAN
+    fx_add(K_GAIN);                                      /* SKRATCH starts with EFX2 OFF: its DELAY (88 KB) is made
+                                                          * only when picked, and PUNCH gets the room */
+#else
     fx_add(K_DELAY);
+#endif
     fx_add(K_GAIN);
     fx_add(K_AMP);                                       /* the AMP card: rack slot 3, after EFX3 */
     slot_kind[0] = K_DRIVE;
-    slot_kind[1] = K_DELAY;
+    slot_kind[1] = APP_SKRATCH_CLEAN ? K_GAIN : K_DELAY;
     slot_set(2, SK_OFF);
     eng.fx.slot[1].mix = 9000;
 #if APP_SKRATCH_CLEAN
@@ -1451,6 +1557,10 @@ void app_init(uint32_t palette)
     slot_set(1, SK_OFF);
     unit_set(&fx_u[AMP_SLOT], PD_AMP_MODEL, PD_AMP_OFF);
 #endif
+    if (pd_node_make(&eng.punch, &arena, &PD_PUNCH, PD_FS))
+        eng.punch.dsp = NULL;                            /* no room: no PUNCH (MENU says so) */
+    k.punch_fx = -1;
+    midi_punch_last = -1;
     ui.master = eng.master = 26214;
     ui.loop_level = 32767;
     ui.bpm10 = 1200;

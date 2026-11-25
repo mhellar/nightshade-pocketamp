@@ -69,6 +69,13 @@
   <kbd>h</kbd> hamster, <kbd>g</kbd> drop GRID / FREE. Let go and the loop is back on the beat. An MPC on Web MIDI
   plays the same notes (36..42, 48..65; CC 20 jog).
 </p>
+<p class="help">
+  <b>PUNCH</b> (FX//MASTER's 36 punch-in effects, after the deck): MENU (<kbd>Esc</kbd> held) &gt; PUNCH. <kbd>←</kbd><kbd>→</kbd>
+  pick the effect, the wheel its amount, <kbd>Enter</kbd> held punches it in (with it held, <kbd>←</kbd>/<kbd>→</kbd> latch it),
+  <kbd>←</kbd>+<kbd>→</kbd> together let go of all. As MPC pads from any page: <kbd>Shift</kbd>+<kbd>A</kbd>/<kbd>S</kbd>/<kbd>D</kbd>
+  pick the bank TIME / TONE / SPACE, <kbd>Shift</kbd>+<kbd>1</kbd>..<kbd>0</kbd> <kbd>-</kbd> <kbd>=</kbd> hold its twelve
+  (MIDI channel 2, notes 36..71; note 72 lets go of all; CC 20 the last pad's amount).
+</p>
 <script type="module">
 const lcd = document.getElementById('lcd').getContext('2d');
 const status = document.getElementById('status');
@@ -144,7 +151,21 @@ const TECH_KEYS = '1234567890qwertyui';                 // BABY DRAG STAB FORWAR
                                                         // 2-CLICK ORBIT CRAB TWIDDLE TAZER SCRIBBLE HYDROPLANE LASER COMBO
 const DECK = { b: 37, n: 38, f: 39, c: 40, h: 41, g: 42 };   // backspin, brake, freeze (held), cut (held), hamster, drop
 const held = new Map();
+/* PUNCH pads: Shift + the number row, as an MPC on MIDI channel 2 (app.c punch_midi: notes 36 + effect) */
+const PUNCH_CODES = ['Digit1','Digit2','Digit3','Digit4','Digit5','Digit6','Digit7','Digit8','Digit9','Digit0','Minus','Equal'];
+const PUNCH_BANK = { KeyA: 0, KeyS: 1, KeyD: 2 };
+let punchBank = 0;
+const punchHeld = new Map();
 addEventListener('keydown', (e) => {
+  if (e.shiftKey && !e.repeat && PUNCH_BANK[e.code] !== undefined) { punchBank = PUNCH_BANK[e.code]; e.preventDefault(); return; }
+  if (e.shiftKey && PUNCH_CODES.includes(e.code)) {
+    e.preventDefault();
+    if (e.repeat || punchHeld.has(e.code)) return;
+    const n = 36 + punchBank * 12 + PUNCH_CODES.indexOf(e.code);
+    punchHeld.set(e.code, n);
+    midi([0x91, n, 100]);
+    return;
+  }
   if (KNOB[e.key] !== undefined) { e.preventDefault(); knob(KNOB[e.key]); return; }
   if (e.repeat) { if (KEYMAP[e.key] !== undefined) e.preventDefault(); return; }
   if (KEYMAP[e.key] !== undefined) { e.preventDefault(); down |= KEYMAP[e.key]; sendKeys(); return; }
@@ -153,6 +174,7 @@ addEventListener('keydown', (e) => {
   if (n !== undefined) { held.set(k, n); midi([0x90, n, 100]); }
 });
 addEventListener('keyup', (e) => {
+  if (punchHeld.has(e.code)) { midi([0x81, punchHeld.get(e.code), 0]); punchHeld.delete(e.code); return; }
   if (KEYMAP[e.key] !== undefined) { down &= ~KEYMAP[e.key]; sendKeys(); return; }
   const k = e.key.toLowerCase();
   if (held.has(k)) { midi([0x80, held.get(k), 0]); held.delete(k); }

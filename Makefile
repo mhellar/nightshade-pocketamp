@@ -15,9 +15,9 @@ CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-si
           -fsanitize=address,undefined -fno-sanitize-recover=undefined \
           -Isrc/dsp -I$(BUILD)
 DSP := src/dsp/pd_core.c src/dsp/pd_osc.c src/dsp/pd_modules.c src/dsp/pd_effects.c src/dsp/pd_rack.c src/dsp/pd_looper.c \
-       src/dsp/pd_tuner.c src/dsp/pd_metro.c src/dsp/pd_deck.c
+       src/dsp/pd_tuner.c src/dsp/pd_metro.c src/dsp/pd_deck.c src/dsp/pd_punch.c
 
-.PHONY: test wav ui sim clean deck
+.PHONY: test wav ui sim clean deck punch
 test: $(BUILD)/test_dsp
 	$(BUILD)/test_dsp
 
@@ -32,6 +32,14 @@ $(BUILD)/test_deck: $(DSP) tests/test_deck.c host/wav.c $(wildcard src/dsp/*.h) 
 deck: $(BUILD)/test_deck
 	mkdir -p $(BUILD)/wav
 	$(BUILD)/test_deck $(BUILD)/wav
+
+$(BUILD)/test_punch: $(DSP) tests/test_punch.c host/wav.c $(wildcard src/dsp/*.h) host/wav.h $(BUILD)/pd_tables.h
+	$(CC) $(CFLAGS) -o $@ $(DSP) tests/test_punch.c host/wav.c -lm
+
+# PUNCH (pd_punch: FX//MASTER's 36 punch-in effects): checks, and the renders in build/wav/
+punch: $(BUILD)/test_punch
+	mkdir -p $(BUILD)/wav
+	$(BUILD)/test_punch $(BUILD)/wav
 
 $(BUILD)/pd_tables.h: tools/gen_tables.py Makefile
 	mkdir -p $(BUILD)

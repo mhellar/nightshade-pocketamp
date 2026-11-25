@@ -435,7 +435,7 @@ static void session(void)
     run(500);
     keys &= (uint8_t)~APP_K_HOME;
     run(120);
-    EXPECT(app_model()->page == UI_PAGE_LIST && app_model()->nrows == 11, "MENU not open (page %d rows %d)",
+    EXPECT(app_model()->page == UI_PAGE_LIST && app_model()->nrows == 12, "MENU not open (page %d rows %d)",
            app_model()->page, app_model()->nrows);
     tap(APP_K_DN);                                 /* GATE */
     for (int i = 0; i < 12; i++)

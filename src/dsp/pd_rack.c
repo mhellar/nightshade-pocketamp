@@ -5,6 +5,7 @@
 #include "pd_deck.h"
 #include "pd_looper.h"
 #include "pd_modules.h"
+#include "pd_punch.h"
 
 int pd_rack_add(pd_rack *r, pd_arena *a, const PendelDSP *dsp, uint32_t sample_rate)
 {
@@ -117,9 +118,18 @@ void pd_engine_process(pd_engine *e, const int16_t *in, int16_t *out_lr, unsigne
     e->looper.dsp->process(e->looper.state, a, a, frames);
     if (e->deck.dsp)
         e->deck.dsp->process(e->deck.state, a, a, frames);
-    for (unsigned i = 0; i < frames; i++) {
-        int32_t m = (pd_clamp(a[i], -65535, 65535) * (e->master >> 2)) >> 13;
-        out_lr[2 * i] = out_lr[2 * i + 1] = (int16_t)pd_sat16(m);
+    if (e->punch.dsp) {
+        pd_sample l[PD_BLOCK], r[PD_BLOCK];
+        pd_punch_render(e->punch.state, a, l, r, frames);
+        for (unsigned i = 0; i < frames; i++) {
+            out_lr[2 * i] = (int16_t)pd_sat16((pd_clamp(l[i], -65535, 65535) * (e->master >> 2)) >> 13);
+            out_lr[2 * i + 1] = (int16_t)pd_sat16((pd_clamp(r[i], -65535, 65535) * (e->master >> 2)) >> 13);
+        }
+    } else {
+        for (unsigned i = 0; i < frames; i++) {
+            int32_t m = (pd_clamp(a[i], -65535, 65535) * (e->master >> 2)) >> 13;
+            out_lr[2 * i] = out_lr[2 * i + 1] = (int16_t)pd_sat16(m);
+        }
     }
 
     if (e->load.now) {

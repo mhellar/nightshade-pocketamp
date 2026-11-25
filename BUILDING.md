@@ -102,6 +102,7 @@ boot loader.
 | HOME | home; held 0.7 s: MENU (input gain, gate, low cut, colours, levels, the tempo); in MENU a tap closes it |
 | VOL+ | the tape, from any page, on the press: records, closes the take, overdubs, plays |
 | VOL- | stops the tape (stopped: plays it from the top); held 2 s it clears. The volume is the volume knob (and MENU > MASTER) |
+| PUNCH page (MENU > PUNCH) | 36 punch-in effects (FX//MASTER's) in banks TIME / TONE / SPACE: LEFT / RIGHT the effect, PARAM its amount, PUSH held punches it in (LEFT or RIGHT while held: latch), LEFT + RIGHT together let go of all. MIDI channel 2 from any page (any channel on the page): notes 36..71 hold effects 0..35, 72 lets go of all, CC 20 the last pad's amount, CC 21 the selected one's |
 
 ## Console
 

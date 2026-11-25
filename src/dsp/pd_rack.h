@@ -29,7 +29,7 @@ void pd_rack_remove(pd_rack *r, unsigned at);
 void pd_rack_process(pd_rack *r, pd_sample *buf, unsigned frames);   /* in place, frames <= PD_BLOCK */
 
 /* --------------------------------------------------------------- engine --- */
-/* One chain:  [source] -> [FX rack] -> [looper] -> [deck] -> out
+/* One chain:  [source] -> [FX rack] -> [looper] -> [deck] -> [punch] -> out
  * The source is chosen: the instrument (the synth) or the audio input through its buffer stage (PD_INPUT).
  * Switching crossfades over a block; the instrument's note is released when it is switched away. */
 
@@ -49,6 +49,7 @@ typedef struct {
     pd_rack fx;
     pd_node looper;
     pd_node deck;              /* the turntable on the looper's tape (pd_deck); dsp NULL = none */
+    pd_node punch;             /* the punch-in effects (pd_punch), stereo; dsp NULL = none (the app makes it if it fits) */
     uint8_t source, prev;
     int32_t master;            /* Q15, PD_UNIT = 1x */
     pd_load load;
