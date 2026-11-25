@@ -940,9 +940,11 @@ static void deck_midi(uint8_t st, uint8_t d1, uint8_t d2)
 }
 
 /* PUNCH from MIDI: channel 2 from any page, or any channel while the PUNCH page is open (the deck has the rest).
- * Notes 36 .. 71 hold effects 0 .. 35 (TIME, TONE, SPACE: an MPC's pad banks A B C laid out from 36), 72 lets go of
- * everything latched; CC 20 the amount of the pad played last (absolute), CC 21 the selected effect's */
+ * Sixteen pads (an MPC Sample sends notes 36 .. 51 on channel 1): 36 .. 47 hold the twelve effects of the bank on
+ * screen, 48 / 49 / 50 pick the bank TIME / TONE / SPACE, 51 lets go of everything latched. CC 20 the amount of the
+ * pad played last (absolute), CC 21 the selected effect's */
 static int8_t midi_punch_last = -1;
+static int8_t midi_pad_fx[PD_PUNCH_BANK];             /* the effect each pad holds (-1: none) */
 /* the last MIDI message heard (any), for PUNCH's title: what an MPC actually sends */
 static volatile uint32_t midi_seen_n;
 static volatile uint8_t midi_seen[3];
@@ -960,20 +962,32 @@ static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
             pd_punch_amount(eng.punch.state, (unsigned)f, (int32_t)d2 * PD_PARAM_MAX / 127);
         return 1;
     }
-    if ((on || off) && d1 >= 36 && d1 < 36 + PD_PUNCH_FX) {
-        unsigned f = d1 - 36u;
-        pd_punch_hold(eng.punch.state, f, PD_PH_MIDI, on);
-        if (on) {
+    if ((on || off) && d1 >= 36 && d1 < 36 + PD_PUNCH_BANK) {
+        unsigned i = d1 - 36u;
+        if (on) {                                        /* the bank on screen now; its note-off lets go of the same */
+            unsigned f = ui.row[P_PUNCH] / PD_PUNCH_BANK * PD_PUNCH_BANK + i;
+            midi_pad_fx[i] = (int8_t)f;
+            pd_punch_hold(eng.punch.state, f, PD_PH_MIDI, 1);
             midi_punch_last = (int8_t)f;
-            if (ui.page == P_PUNCH && k.punch_fx < 0)
+            if (k.punch_fx < 0)
                 ui.row[P_PUNCH] = (uint8_t)f;            /* the screen follows the pads */
+        } else if (midi_pad_fx[i] >= 0) {
+            pd_punch_hold(eng.punch.state, (unsigned)midi_pad_fx[i], PD_PH_MIDI, 0);
+            midi_pad_fx[i] = -1;
         }
         return 1;
     }
-    if (on && d1 == 36 + PD_PUNCH_FX) {
+    if (on && d1 >= 48 && d1 < 48 + PD_PUNCH_BANKS) {
+        if (k.punch_fx < 0)
+            ui.row[P_PUNCH] = (uint8_t)((d1 - 48u) * PD_PUNCH_BANK + ui.row[P_PUNCH] % PD_PUNCH_BANK);
+        return 1;
+    }
+    if (on && d1 == 51) {
         pd_punch_unlatch_all(eng.punch.state);
         return 1;
     }
+    if (off && d1 >= 48 && d1 <= 51)
+        return 1;
     return ui.page == P_PUNCH;                           /* on the page, the deck hears none of it */
 }
 
@@ -1597,6 +1611,8 @@ void app_init(uint32_t palette)
         eng.punch.dsp = NULL;                            /* no room: no PUNCH (MENU says so) */
     k.punch_fx = -1;
     midi_punch_last = -1;
+    for (unsigned i = 0; i < PD_PUNCH_BANK; i++)
+        midi_pad_fx[i] = -1;
     ui.master = eng.master = 26214;
     ui.loop_level = 32767;
     ui.bpm10 = 1200;
