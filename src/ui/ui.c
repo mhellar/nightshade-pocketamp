@@ -522,17 +522,24 @@ static void tape_band(const ui_model_t *m, int focus)
     LINT_CELL(PANEL_X, TAPE_Y, PANEL_X + PANEL_W, TAPE_Y + TAPE_H);
     icon_in(lx, TAPE_Y + 3 + AF_S_CAP_Y, 12, AF_S_CAP_H, IC_LOOP, 12, lc, bg);       /* as a card: name, state, gauge */
     cv_text_on(lx + 14, TAPE_Y + 3, &AF_S, "TAPE", lc, bg);
-    if (text_w(&AF_M, loop_word(m->loop_state)) <= 54)
-        cv_text_on(lx, TAPE_Y + 17, &AF_M, loop_word(m->loop_state), vc, bg);
-    else
-        cv_text_fit(lx, TAPE_Y + 20, &AF_S, loop_word(m->loop_state), vc, bg, 54);
+    {   /* the deck's move (a technique, SPIN, BRAKE ..) over the loop's state while it has the record */
+        const char *w = m->deck_word[0] ? m->deck_word : loop_word(m->loop_state);
+        uint16_t c = m->deck_word[0] ? T_REC : vc;                                    /* (the needle's on it) */
+        if (text_w(&AF_M, w) <= 54)
+            cv_text_on(lx, TAPE_Y + 17, &AF_M, w, c, bg);
+        else
+            cv_text_fit(lx, TAPE_Y + 20, &AF_S, w, c, bg, 54);
+    }
     d = put_u(len, m->loop_len_ms / 1000u);                                            /* its length */
     *d++ = '.';
     *d++ = (char)('0' + m->loop_len_ms / 100u % 10u);
     *d++ = ' ';
     *d++ = 'S';
     *d = 0;
-    cv_text_on(lx, TAPE_Y + 34, &AF_S, len, dc, bg);
+    if (focus && m->deck_sel[0])                                                      /* in focus: the technique PUSH plays */
+        cv_text_fit(lx, TAPE_Y + 34, &AF_S, m->deck_sel, T_THEME, bg, 54);
+    else
+        cv_text_on(lx, TAPE_Y + 34, &AF_S, len, dc, bg);
     cv_rect(lx, TAPE_Y + TAPE_H - 9, 52, 3, T_RAISE);                                  /* its level */
     cv_rect(lx, TAPE_Y + TAPE_H - 9, 52 * m->loop_level / 32767, 3, focus ? T_ACCENT : T_THEME);
     tape_strip(PANEL_X + 64, TAPE_Y + 6, PANEL_W - 70, TAPE_H - 12, m, loop_colour(m->loop_state), T_DIM, bg);

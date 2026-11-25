@@ -335,21 +335,50 @@ static void session(void)
         printf("  the take: %u ms -> %u.%u BPM, %u beats\n", ms, bpm10 / 10, bpm10 % 10, beats);
     }
     shot("08_tape_playing");
-    tap(APP_K_SEL);                                /* overdub */
+    tap(APP_K_LOOP);                               /* overdub (VOL+: on the band PUSH is the deck's) */
     pluck(134, 99);
     run(500);
     EXPECT(app_model()->loop_state == UI_LOOP_DUB, "not overdubbing (%d)", app_model()->loop_state);
     shot("09_tape_dub");
-    tap(APP_K_SEL);
+    tap(APP_K_LOOP);
     pluck_on = 0;
     run(300);
+
+    /* the deck: on the band PUSH held plays the technique (its name over the tape), the knob is the hand, HOME the
+     * backspin; let go and the loop plays itself again */
+    EXPECT(app_model()->deck_sel[0] && !app_model()->deck_word[0], "the deck: sel '%s' word '%s'",
+           app_model()->deck_sel, app_model()->deck_word);
+    keys |= APP_K_SEL;
+    run(400);
+    EXPECT(strcmp(app_model()->deck_word, "BABY") == 0, "PUSH held: the deck says '%s'", app_model()->deck_word);
+    shot("09a_deck_scratch");
+    app_knob(2, now);                              /* held: the knob picks the technique */
+    run(700);
+    EXPECT(strcmp(app_model()->deck_word, "STAB") == 0, "PUSH held + 2 detents: '%s'", app_model()->deck_word);
+    keys &= (uint8_t)~APP_K_SEL;
+    run(100);
+    EXPECT(!app_model()->deck_word[0] && app_model()->loop_state == UI_LOOP_PLAY, "let go: '%s', state %d",
+           app_model()->deck_word, app_model()->loop_state);
+    for (int i = 0; i < 6; i++) {                  /* the hand */
+        app_knob(i < 3 ? -1 : 1, now);
+        run(12);
+    }
+    EXPECT(strcmp(app_model()->deck_word, "HAND") == 0, "the knob on the band: '%s'", app_model()->deck_word);
+    shot("09b_deck_hand");
+    run(300);
+    tap(APP_K_HOME);
+    run(150);
+    EXPECT(strcmp(app_model()->deck_word, "SPIN") == 0, "HOME on the band: '%s'", app_model()->deck_word);
+    shot("09c_deck_spin");
+    run(6000);                                     /* the spin, then the loop on the next bar */
+    EXPECT(!app_model()->deck_word[0], "after the spin: '%s'", app_model()->deck_word);
 
     tap(APP_K_HOME);
     run(200);
     shot("10_home_playing");
 
     focus_card(CARD_TAPE);
-    press(APP_K_SEL, 900);                         /* held 0.7 s: stop */
+    tap(APP_K_STOP);                               /* VOL-: stop */
     EXPECT(app_model()->loop_state == UI_LOOP_STOP, "not stopped (%d)", app_model()->loop_state);
     tap(APP_K_HOME);
     run(100);

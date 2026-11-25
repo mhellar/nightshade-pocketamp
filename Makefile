@@ -15,15 +15,23 @@ CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-si
           -fsanitize=address,undefined -fno-sanitize-recover=undefined \
           -Isrc/dsp -I$(BUILD)
 DSP := src/dsp/pd_core.c src/dsp/pd_osc.c src/dsp/pd_modules.c src/dsp/pd_effects.c src/dsp/pd_rack.c src/dsp/pd_looper.c \
-       src/dsp/pd_tuner.c src/dsp/pd_metro.c
+       src/dsp/pd_tuner.c src/dsp/pd_metro.c src/dsp/pd_deck.c
 
-.PHONY: test wav ui sim clean
+.PHONY: test wav ui sim clean deck
 test: $(BUILD)/test_dsp
 	$(BUILD)/test_dsp
 
 wav: $(BUILD)/test_dsp
 	mkdir -p $(BUILD)/wav
 	$(BUILD)/test_dsp $(BUILD)/wav
+
+$(BUILD)/test_deck: $(DSP) tests/test_deck.c host/wav.c $(wildcard src/dsp/*.h) host/wav.h $(BUILD)/pd_tables.h
+	$(CC) $(CFLAGS) -o $@ $(DSP) tests/test_deck.c host/wav.c -lm
+
+# the deck (pd_deck: NU//METAL's turntable on the looper's tape): checks, and the renders in build/wav/
+deck: $(BUILD)/test_deck
+	mkdir -p $(BUILD)/wav
+	$(BUILD)/test_deck $(BUILD)/wav
 
 $(BUILD)/pd_tables.h: tools/gen_tables.py Makefile
 	mkdir -p $(BUILD)
@@ -52,14 +60,14 @@ $(GEN)/ui_keycaps.h: tools/gen_aa_keycaps.py tools/aa_raster.py
 
 APP := src/app/app.c src/ui/ui.c
 $(BUILD)/ui_render: $(APP) $(DSP) src/ui/gfx.c src/ui/ui.h src/app/app.h tests/ui_render.c $(UI_HDR) $(BUILD)/pd_tables.h
-	$(CC) $(UI_CFLAGS) -DUI_LINT -o $@ $(APP) $(DSP) tests/ui_render.c
+	$(CC) $(UI_CFLAGS) -DUI_LINT -DAPP_SKRATCH_CLEAN=0 -o $@ $(APP) $(DSP) tests/ui_render.c
 
 ui: $(BUILD)/ui_render
 	rm -rf $(BUILD)/ui && mkdir -p $(BUILD)/ui
 	$(BUILD)/ui_render $(BUILD)/ui
 	python3 tools/ppm2png.py $(BUILD)/ui
 
-SIM_EXPORTS := _sim_init,_sim_in,_sim_out,_sim_screen,_sim_audio,_sim_keys,_sim_volume,_sim_midi,_sim_frame
+SIM_EXPORTS := _sim_init,_sim_in,_sim_out,_sim_screen,_sim_audio,_sim_keys,_sim_volume,_sim_knob,_sim_midi,_sim_frame
 sim/pendel.wasm: $(APP) $(DSP) src/ui/gfx.c src/ui/ui.h src/app/app.h sim/sim_api.c $(UI_HDR) $(BUILD)/pd_tables.h
 	emcc -std=c11 -O2 -Wall -Wextra -Wno-unused-function -DUI_POOL= -DAPP_POOL= \
 	     -Isrc/ui -Isrc/app -Isrc/dsp -I$(BUILD) -I$(GEN) \

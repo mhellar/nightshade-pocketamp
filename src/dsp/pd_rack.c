@@ -2,6 +2,7 @@
  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
 #include "pd_rack.h"
 
+#include "pd_deck.h"
 #include "pd_looper.h"
 #include "pd_modules.h"
 
@@ -69,7 +70,10 @@ int pd_engine_init(pd_engine *e, pd_arena *a, uint32_t sample_rate)
     e->source = e->prev = PD_SRC_INSTRUMENT;
     if (pd_node_make(&e->instrument, a, &PD_SYNTH, sample_rate) || pd_node_make(&e->buffer, a, &PD_INPUT, sample_rate))
         return -1;
-    return pd_node_make(&e->looper, a, &PD_LOOPER, sample_rate);
+    if (pd_node_make(&e->looper, a, &PD_LOOPER, sample_rate) || pd_node_make(&e->deck, a, &PD_DECK, sample_rate))
+        return -1;
+    pd_deck_attach(e->deck.state, e->looper.state);
+    return 0;
 }
 
 void pd_engine_select(pd_engine *e, unsigned source)
@@ -111,6 +115,8 @@ void pd_engine_process(pd_engine *e, const int16_t *in, int16_t *out_lr, unsigne
     }
     pd_rack_process(&e->fx, a, frames);
     e->looper.dsp->process(e->looper.state, a, a, frames);
+    if (e->deck.dsp)
+        e->deck.dsp->process(e->deck.state, a, a, frames);
     for (unsigned i = 0; i < frames; i++) {
         int32_t m = (pd_clamp(a[i], -65535, 65535) * (e->master >> 2)) >> 13;
         out_lr[2 * i] = out_lr[2 * i + 1] = (int16_t)pd_sat16(m);

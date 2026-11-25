@@ -28,4 +28,18 @@ uint32_t pd_looper_length(const void *state);   /* samples, 0 while empty or rec
  * recording: so far), the play / record position, the room */
 const uint8_t *pd_looper_peek(const void *state, uint32_t *len, uint32_t *pos, uint32_t *cap);
 
+/* for the deck (pd_deck): the tape as it stands (len 0 while empty or recording), and the loop's own playhead */
+typedef struct {
+    const uint8_t *codes;
+    const int16_t *bpred;
+    const uint8_t *bidx;
+    uint32_t len, pos;
+} pd_loop_view;
+void pd_looper_view(const void *state, pd_loop_view *v);
+/* on: the deck has the record, the loop's playback fades out (PD_LOOPER_FADE) but its playhead runs on, so the
+ * beat is kept; off: it fades back in where it is */
+void pd_looper_hold(void *state, int on);
+/* the playhead to pos (mod the length), the decoder primed there: the deck lets go of the record where it is */
+void pd_looper_seek(void *state, uint32_t pos);
+
 #endif

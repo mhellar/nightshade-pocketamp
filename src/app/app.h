@@ -23,6 +23,10 @@
 #define PENDEL_VERSION "dev"               /* a release build sets it: PENDEL_RELEASE=1.0.0-beta firmware/pa/build.sh */
 #endif
 
+#ifndef APP_SKRATCH_CLEAN
+#define APP_SKRATCH_CLEAN 1                /* SKRATCH: boot with a clean chain (EFX and AMP off) for a sampler's line in */
+#endif
+
 #ifndef APP_SOURCE_SELECT
 #define APP_SOURCE_SELECT 0                /* 1: the synthesizer as a second source (its code stays; Pendel is input only) */
 #endif

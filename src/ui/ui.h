@@ -54,6 +54,9 @@ typedef struct {
     uint16_t loop_level;               /* 0 .. 32767 */
     uint8_t wave[UI_WAVE];             /* the loop's peaks, 0 .. 255, across the loop (recording: across the room) */
     uint16_t wave_n;                   /* bins that hold sound (recording: so far) */
+    /* the deck (the turntable on the tape): what it is doing ("" = the loop plays itself), the technique PUSH plays */
+    char deck_word[12];
+    char deck_sel[12];
     int8_t scope[UI_SCOPE];            /* the output, the latest cycle-ish */
     uint16_t in_level, out_level;      /* peak, 0 .. 32767 */
     uint16_t master;                   /* 0 .. 32767 */

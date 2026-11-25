@@ -33,7 +33,7 @@
 </style>
 </head>
 <body>
-<h1>PENDEL · POCKET AMP SIMULATOR</h1>
+<h1>PENDEL SKRATCH · POCKET AMP SIMULATOR</h1>
 <div class="device">
   <canvas id="lcd" width="240" height="240"></canvas>
   <div class="controls">
@@ -46,7 +46,7 @@
 <div class="bar">
   <button class="start" id="start">Start audio</button>
   <label>Input <select id="input">
-    <option value="demo">Demo guitar</option><option value="mic">Microphone</option><option value="off">Silence</option>
+    <option value="beat">Demo beat (90 BPM)</option><option value="mic">Mic / line in (the MPC)</option><option value="demo">Demo guitar</option><option value="off">Silence</option>
   </select></label>
   <label>Palette <select id="palette">
     <option value="0">GREY</option><option value="1">GREEN</option><option value="2">AMBER</option><option value="3">ICE</option>
@@ -59,6 +59,15 @@
   PARAM: <kbd>↑</kbd><kbd>↓</kbd> or the wheel over the screen, <kbd>Enter</kbd> its push. <kbd>←</kbd><kbd>→</kbd> LEFT / RIGHT,
   <kbd>Esc</kbd> HOME (hold: MENU). The tape, from any page: <kbd>Space</kbd> VOL+ records, closes, overdubs and plays;
   <kbd>Backspace</kbd> VOL- stops it (stopped: plays from the top), held 2 s it clears.
+</p>
+<p class="help">
+  <b>SKRATCH.</b> Record a loop (<kbd>Space</kbd>, then <kbd>Space</kbd> again on the one), then focus the TAPE band
+  (<kbd>→</kbd> four times). The wheel is your hand on the record, <kbd>Enter</kbd> held plays the technique (turn
+  while held to change it), <kbd>Esc</kbd> is the backspin. Anywhere: <kbd>1</kbd>..<kbd>0</kbd> <kbd>q</kbd>..<kbd>i</kbd>
+  hold a technique (BABY DRAG STAB FORWARD BACKWARD CHIRP TRANSFORM TEAR FLARE 2-CLICK ORBIT CRAB TWIDDLE TAZER
+  SCRIBBLE HYDROPLANE LASER COMBO), <kbd>b</kbd> backspin, <kbd>n</kbd> brake, <kbd>f</kbd> freeze, <kbd>c</kbd> cut,
+  <kbd>h</kbd> hamster, <kbd>g</kbd> drop GRID / FREE. Let go and the loop is back on the beat. An MPC on Web MIDI
+  plays the same notes (36..42, 48..65; CC 20 jog).
 </p>
 <script type="module">
 const lcd = document.getElementById('lcd').getContext('2d');
@@ -110,8 +119,16 @@ document.getElementById('palette').onchange = (e) => node && node.port.postMessa
 
 /* a knob detent: a short tap of L or R, as the firmware makes one */
 function tapKey(k) { down |= k; sendKeys(); setTimeout(() => { down &= ~k; sendKeys(); }, 40); }
-document.getElementById('lcd').addEventListener('wheel', (e) => { e.preventDefault(); tapKey(e.deltaY > 0 ? 4 : 8); }, { passive: false });
-document.querySelectorAll('button.k.tap').forEach(b => b.addEventListener('click', () => tapKey(+b.dataset.k)));
+/* the PARAM knob: detents to app_knob, as the firmware sends them (on the deck: the jog, so the wheel scratches) */
+function knob(d) { node && node.port.postMessage({ type: 'knob', detents: d }); }
+let wheelAcc = 0;
+document.getElementById('lcd').addEventListener('wheel', (e) => {
+  e.preventDefault();
+  wheelAcc += e.deltaY;
+  const d = Math.trunc(wheelAcc / 25);                  // a trackpad's stream: a detent every 25 px
+  if (d) { wheelAcc -= d * 25; knob(-d); }
+}, { passive: false });
+document.querySelectorAll('button.k.tap').forEach(b => b.addEventListener('click', () => knob(+b.dataset.k === 8 ? 1 : -1)));
 document.querySelectorAll('button.k:not(.tap)').forEach(b => {
   const k = +b.dataset.k;
   b.addEventListener('pointerdown', (e) => { b.setPointerCapture(e.pointerId); down |= k; sendKeys(); });
@@ -121,17 +138,19 @@ document.querySelectorAll('button.k:not(.tap)').forEach(b => {
 });
 
 const KEYMAP = { ArrowLeft: 1, ArrowRight: 2, Enter: 16, ' ': 32, Escape: 64, Backspace: 128 };
-const KNOB = { ArrowUp: 8, ArrowDown: 4 };
-const PIANO = { a: 0, w: 1, s: 2, e: 3, d: 4, f: 5, t: 6, g: 7, y: 8, h: 9, u: 10, j: 11, k: 12 };
+const KNOB = { ArrowUp: 1, ArrowDown: -1 };
+/* the deck, as the firmware's MIDI map (app.c deck_midi): held keys hold a technique; the rest one-shots or holds */
+const TECH_KEYS = '1234567890qwertyui';                 // BABY DRAG STAB FORWARD BACKWARD CHIRP TRANSFORM TEAR FLARE
+                                                        // 2-CLICK ORBIT CRAB TWIDDLE TAZER SCRIBBLE HYDROPLANE LASER COMBO
+const DECK = { b: 37, n: 38, f: 39, c: 40, h: 41, g: 42 };   // backspin, brake, freeze (held), cut (held), hamster, drop
 const held = new Map();
 addEventListener('keydown', (e) => {
-  if (KNOB[e.key] !== undefined) { e.preventDefault(); tapKey(KNOB[e.key]); return; }
+  if (KNOB[e.key] !== undefined) { e.preventDefault(); knob(KNOB[e.key]); return; }
   if (e.repeat) { if (KEYMAP[e.key] !== undefined) e.preventDefault(); return; }
   if (KEYMAP[e.key] !== undefined) { e.preventDefault(); down |= KEYMAP[e.key]; sendKeys(); return; }
-  const k = e.key.toLowerCase();
-  if (k === 'z') octave = Math.max(24, octave - 12);
-  else if (k === 'x') octave = Math.min(96, octave + 12);
-  else if (PIANO[k] !== undefined) { const n = octave + PIANO[k]; held.set(k, n); midi([0x90, n, 100]); }
+  const k = e.key.toLowerCase(), t = TECH_KEYS.indexOf(k);
+  const n = t >= 0 ? 48 + t : DECK[k];
+  if (n !== undefined) { held.set(k, n); midi([0x90, n, 100]); }
 });
 addEventListener('keyup', (e) => {
   if (KEYMAP[e.key] !== undefined) { down &= ~KEYMAP[e.key]; sendKeys(); return; }

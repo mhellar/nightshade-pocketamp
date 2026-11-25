@@ -15,6 +15,7 @@
  * (it listens to the input, the sound going on; also the push on HOME's scope). */
 #include "app.h"
 
+#include "pd_deck.h"
 #include "pd_effects.h"
 #include "pd_looper.h"
 #include "pd_metro.h"
@@ -118,6 +119,14 @@ typedef struct {
 static uint8_t pool[ARENA_BYTES] APP_POOL;
 static pd_arena arena;
 static pd_engine eng;
+
+/* the deck can take the record: a closed loop, playing, overdubbing or stopped */
+static int deck_ready(void)
+{
+    int st = pd_looper_state(eng.looper.state);
+    return st == PD_LOOP_PLAY || st == PD_LOOP_OVERDUB || st == PD_LOOP_STOP;
+}
+static int on_deck(void);                 /* HOME with the TAPE band in focus, and a record on it */
 static unit_t synth_u, input_u;
 static unit_t fx_u[PD_RACK_SLOTS];        /* in rack order: fx_u[i] is eng.fx.slot[i] */
 static unit_t spare[PD_RACK_SLOTS * 2];   /* effects no slot holds, kept for reuse (their memory stays in the arena) */
@@ -662,6 +671,8 @@ static struct {
     uint8_t stop_acted, stop_held;
 } k;
 
+static int on_deck(void) { return ui.page == P_HOME && ui.home_focus == TAPE_FOCUS && deck_ready(); }
+
 static unsigned bit_index(uint8_t b) { unsigned i = 0; while (!(b & 1u)) { b >>= 1; i++; } return i; }
 
 void app_keys(uint8_t down, uint32_t now)
@@ -679,6 +690,8 @@ void app_keys(uint8_t down, uint32_t now)
         go(ui.page == P_MENU ? P_HOME : P_MENU);
     }
     if ((released & APP_K_HOME) && !k.home_held) {
+        if (on_deck())
+            pd_deck_backspin(eng.deck.state);                /* HOME on HOME, on the deck: the backspin */
         ui.menu = 0;
         go(P_HOME);
     }
@@ -726,6 +739,11 @@ void app_keys(uint8_t down, uint32_t now)
             k.loop_acted = st == PD_LOOP_EMPTY || st == PD_LOOP_RECORD;
             if (k.loop_acted)
                 pd_looper_press(eng.looper.state);           /* starting or closing a take: on the beat */
+            else if (deck_ready()) {
+                pd_deck_scratch(eng.deck.state, 1);          /* a record on the deck: the technique while held
+                                                              * (overdub: VOL+; stop and clear: VOL-) */
+                k.loop_acted = 2;
+            }
         } else if (b == APP_K_SEL && (k.down & ~b))
             k.used |= b;
     }
@@ -758,7 +776,9 @@ void app_keys(uint8_t down, uint32_t now)
         if (!(released & b))
             continue;
         if (k.tape_keys & b) {
-            if (!k.loop_acted && !(k.used & b) && !(k.held & b))
+            if (k.loop_acted == 2)
+                pd_deck_scratch(eng.deck.state, 0);
+            else if (!k.loop_acted && !(k.used & b) && !(k.held & b))
                 pd_looper_press(eng.looper.state);
             k.held &= (uint8_t)~0x80u;
             k.tape_keys &= (uint8_t)~b;
@@ -811,6 +831,19 @@ void app_knob(int32_t detents, uint32_t now)
 {
     int dir = detents > 0 ? 1 : -1;
     int32_t n = detents < 0 ? -detents : detents;
+    if (on_deck()) {                                      /* the deck: the knob is the hand on the record; with the
+                                                           * push held (the technique playing) it picks the technique */
+        if (k.down & APP_K_SEL) {
+            int32_t t = (int32_t)pd_deck_get_technique(eng.deck.state) + detents;
+            t = ((t % PD_TECHS) + PD_TECHS) % PD_TECHS;
+            pd_deck_technique(eng.deck.state, (unsigned)t);
+            k.used |= APP_K_SEL;
+        } else
+            pd_deck_jog(eng.deck.state, detents);
+        knob.t = now;
+        knob.dir = dir;
+        return;
+    }
     while (n--) {
         uint32_t gap = now - knob.t, mult = 1;
         if (knob.dir == dir && gap < ACC_GAP)
@@ -831,10 +864,54 @@ void app_power(int32_t level, int usb) { mdl.batt = (uint8_t)(usb ? 4 : level < 
 
 /* --------------------------------------------------------------- MIDI --- */
 
+/* the deck from MIDI (an MPC's pads, any channel): notes 48 + t hold technique t (PD_TECH_*: BABY .. COMBO),
+ * 36 holds the one chosen, 37 BACKSPIN, 38 BRAKE (again: power on), 39 FREEZE held, 40 CUT held, 41 HAMSTER on/off,
+ * 42 DROP GRID/FREE; CC 20 the jog (relative: 65.. forward, ..63 back), CC 21 REACH, 22 PITCH, 23 TORQUE, 24 LEVEL */
+static uint32_t midi_scr;                        /* a bit per note holding the technique */
+static uint8_t midi_ham, midi_drop;
+
+static void deck_midi(uint8_t st, uint8_t d1, uint8_t d2)
+{
+    void *dk = eng.deck.state;
+    unsigned type = st & 0xF0u;
+    int on = type == 0x90u && d2, off = type == 0x80u || (type == 0x90u && !d2);
+    if (type == 0xB0u) {
+        if (d1 == 20 && d2 != 64)
+            pd_deck_jog(dk, (int32_t)d2 - 64);
+        else if (d1 >= 21 && d1 <= 24) {
+            static const uint8_t P[4] = { PD_DECK_REACH, PD_DECK_PITCH, PD_DECK_TORQUE, PD_DECK_LEVEL };
+            eng.deck.dsp->set_param(dk, P[d1 - 21], (int32_t)d2 * PD_PARAM_MAX / 127);
+        }
+        return;
+    }
+    if (!on && !off)
+        return;
+    if (d1 == 36 || (d1 >= 48 && d1 < 48 + PD_TECHS)) {
+        uint32_t bit = d1 == 36 ? 1u : 1u << (d1 - 47);
+        if (on && d1 >= 48)
+            pd_deck_technique(dk, d1 - 48u);
+        midi_scr = on ? midi_scr | bit : midi_scr & ~bit;
+        pd_deck_scratch(dk, midi_scr != 0);
+    } else if (on && d1 == 37)
+        pd_deck_backspin(dk);
+    else if (on && d1 == 38)
+        pd_deck_brake(dk);
+    else if (d1 == 39)
+        pd_deck_freeze(dk, on);
+    else if (d1 == 40)
+        pd_deck_cut(dk, on);
+    else if (on && d1 == 41)
+        pd_deck_hamster(dk, midi_ham ^= 1u);
+    else if (on && d1 == 42)
+        eng.deck.dsp->set_param(dk, PD_DECK_DROP, (midi_drop ^= 1u) ? PD_PARAM_MAX : 0);
+}
+
 void app_midi(uint8_t st, uint8_t d1, uint8_t d2)
 {
-    if (!APP_SOURCE_SELECT)
-        return;                                  /* no synthesizer to play */
+    if (!APP_SOURCE_SELECT) {
+        deck_midi(st, d1, d2);                   /* no synthesizer to play: the notes play the deck */
+        return;
+    }
     if ((st & 0xF0u) == 0x90u && d2) {
         pd_synth_note_on(synth_u.node.state, d1, d2);
         ui.note = d1;
@@ -938,6 +1015,24 @@ static void fill_loop(void)
     mdl.loop_level = (uint16_t)ui.loop_level;
     span = st == PD_LOOP_RECORD ? cap : len;                 /* recording: the ring is the room, filling up */
     mdl.loop_pos = (uint16_t)frac16(pos, span);
+    {   /* the deck: with the record in hand the tape moves under the head as the needle does */
+        static const char *const MODE[PD_DK_MODES] = { "", "CUT", "HAND", "", "THROW", "SPIN", "BRAKE", "FREEZE",
+                                                       "MOTOR", "WAIT" };
+        pd_deck_info di;
+        const char *w;
+        unsigned i;
+        pd_deck_get_info(eng.deck.state, &di);
+        if (di.mode != PD_DK_OFF && di.len && st != PD_LOOP_RECORD)
+            mdl.loop_pos = (uint16_t)frac16(di.pos, di.len);
+        w = di.mode == PD_DK_SCR ? PD_TECH_NAME[di.tech] : MODE[di.mode < PD_DK_MODES ? di.mode : 0];
+        for (i = 0; w[i] && i < sizeof mdl.deck_word - 1u; i++)
+            mdl.deck_word[i] = w[i];
+        mdl.deck_word[i] = 0;
+        w = deck_ready() ? PD_TECH_NAME[pd_deck_get_technique(eng.deck.state)] : "";
+        for (i = 0; w[i] && i < sizeof mdl.deck_sel - 1u; i++)
+            mdl.deck_sel[i] = w[i];
+        mdl.deck_sel[i] = 0;
+    }
     mdl.wave_n = st == PD_LOOP_EMPTY || !span ? 0 : (uint16_t)(len * UI_WAVE / span);
     for (b = 0; b < mdl.wave_n; b++) {                       /* the blocks' peaks under each bin */
         uint32_t a = b * span / UI_WAVE / PD_LOOPER_BLOCK, j, m = 0;
@@ -965,6 +1060,7 @@ static void fill_tempo(void)
         ui.loop_len = len;
         ui.loop_beats = n;
         ui.bpm10 = n * 600u * PD_FS / len;
+        pd_deck_set_beat(eng.deck.state, len / n);         /* the deck's techniques on the loop's beat */
     }
     if (st == PD_LOOP_EMPTY)
         ui.loop_len = 0;
@@ -1124,6 +1220,9 @@ static void fill_page(void)
                                                           * play; held: clear), KNOB its level */
             hints(UI_KEY_LOOP, loop_next(), UI_KEY_LR, "LEVEL", 0, 0);
             mdl.nhints = 2;
+        } else if (deck_ready()) {                       /* a record on the deck: the knob is the hand, PUSH the
+                                                          * technique (HOME the backspin; VOL- still stops) */
+            hints(UI_KEY_LOOP, loop_next(), UI_KEY_LR, "JOG", UI_KEY_SEL, "SKRATCH");
         } else {
             hints(UI_KEY_LOOP, loop_next(), UI_KEY_STOP, mdl.loop_state == UI_LOOP_STOP ? "PLAY" : "STOP", UI_KEY_LR,
                   "LEVEL");
@@ -1345,6 +1444,13 @@ void app_init(uint32_t palette)
     slot_kind[1] = K_DELAY;
     slot_set(2, SK_OFF);
     eng.fx.slot[1].mix = 9000;
+#if APP_SKRATCH_CLEAN
+    slot_set(0, SK_OFF);                                 /* SKRATCH: a sampler's line out is the record, so the chain
+                                                          * starts clean (no DRIVE, no DELAY, the AMP off); each is
+                                                          * one push away on its card */
+    slot_set(1, SK_OFF);
+    unit_set(&fx_u[AMP_SLOT], PD_AMP_MODEL, PD_AMP_OFF);
+#endif
     ui.master = eng.master = 26214;
     ui.loop_level = 32767;
     ui.bpm10 = 1200;

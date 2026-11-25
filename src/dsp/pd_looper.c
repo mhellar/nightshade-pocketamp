@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
 #include "pd_looper.h"
+#include "pd_adpcm.h"
 
 static const char *const LOOP_NAMES[PD_LOOP_PARAMS] = { "Loop Level" };
 
@@ -8,16 +9,7 @@ static const char *const LOOP_NAMES[PD_LOOP_PARAMS] = { "Loop Level" };
  * index, so playback can start at any block and an overdub re-encodes the block it passes through in place (the
  * decoder reads a sample before the encoder writes it). Re-encoding a decoded sample gives the same code back, so
  * an overdub of silence leaves the loop as it was. */
-static const int16_t STEPS[89] = {
-    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107,
-    118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
-    1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894,
-    6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
-    32767,
-};
-static const int8_t INDEX_STEP[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
-
-typedef struct { int32_t pred, idx; } adpcm_t;
+typedef pd_adpcm adpcm_t;
 
 typedef struct {
     uint8_t *codes;            /* two samples a byte, the earlier in the low nibble */
@@ -29,6 +21,7 @@ typedef struct {
     int32_t level;             /* Q15 */
     int32_t gain, target;      /* playback gain, ramped by PD_UNIT / PD_LOOPER_FADE a sample */
     uint8_t state;
+    uint8_t held;              /* the deck has the record: playback fades out, the loop runs on underneath */
 } looper_t;
 
 static uint32_t blocks(uint32_t sr) { return (sr * PD_LOOPER_SECONDS + PD_LOOPER_BLOCK - 1u) / PD_LOOPER_BLOCK; }
@@ -38,42 +31,9 @@ static size_t loop_mem(uint32_t sr)
     return (size_t)(sr * PD_LOOPER_SECONDS + 1u) / 2u + blocks(sr) * (sizeof(int16_t) + 2u) + 4u;
 }
 
-static int32_t adpcm_step(adpcm_t *s, unsigned code)
-{
-    int32_t st = STEPS[s->idx], d = st >> 3;
-    if (code & 4)
-        d += st;
-    if (code & 2)
-        d += st >> 1;
-    if (code & 1)
-        d += st >> 2;
-    s->pred = pd_clamp(code & 8 ? s->pred - d : s->pred + d, -32768, 32767);
-    s->idx = pd_clamp(s->idx + INDEX_STEP[code & 7], 0, 88);
-    return s->pred;
-}
-
-static unsigned adpcm_code(const adpcm_t *s, int32_t x)
-{
-    int32_t st = STEPS[s->idx], d = x - s->pred;
-    unsigned code = 0;
-    if (d < 0) {
-        code = 8;
-        d = -d;
-    }
-    if (d >= st) {
-        code |= 4;
-        d -= st;
-    }
-    if (d >= st >> 1) {
-        code |= 2;
-        d -= st >> 1;
-    }
-    if (d >= st >> 2)
-        code |= 1;
-    return code;
-}
-
-static unsigned get_code(const looper_t *l, uint32_t i) { return (l->codes[i >> 1] >> ((i & 1u) << 2)) & 15u; }
+#define adpcm_step pd_adpcm_step
+#define adpcm_code pd_adpcm_code
+static unsigned get_code(const looper_t *l, uint32_t i) { return pd_adpcm_get(l->codes, i); }
 
 static void put_code(looper_t *l, uint32_t i, unsigned c)
 {
@@ -128,6 +88,7 @@ static void loop_reset(void *st)
     looper_t *l = st;
     l->len = l->pos = l->peak = 0;
     l->gain = l->target = 0;
+    l->held = 0;
     l->state = PD_LOOP_EMPTY;
 }
 
@@ -200,6 +161,35 @@ uint32_t pd_looper_length(const void *st)
     return l->state == PD_LOOP_EMPTY || l->state == PD_LOOP_RECORD ? 0 : l->len;
 }
 
+void pd_looper_view(const void *st, pd_loop_view *v)
+{
+    const looper_t *l = st;
+    v->codes = l->codes;
+    v->bpred = l->bpred;
+    v->bidx = l->bidx;
+    v->len = pd_looper_length(l);
+    v->pos = l->pos;
+}
+
+void pd_looper_hold(void *st, int on) { ((looper_t *)st)->held = (uint8_t)(on != 0); }
+
+void pd_looper_seek(void *st, uint32_t pos)
+{
+    looper_t *l = st;
+    if (!l->len || l->state == PD_LOOP_RECORD)
+        return;
+    pos %= l->len;
+    uint32_t b = pos / PD_LOOPER_BLOCK;
+    l->dec.pred = l->bpred[b];                /* the decoder primed from its block's start up to pos */
+    l->dec.idx = l->bidx[b];
+    for (uint32_t i = b * PD_LOOPER_BLOCK; i < pos; i++)
+        adpcm_step(&l->dec, get_code(l, i));
+    if (l->state == PD_LOOP_OVERDUB)
+        l->enc = l->dec;
+    l->pos = pos;
+    l->peak = 0;
+}
+
 const uint8_t *pd_looper_peek(const void *st, uint32_t *len, uint32_t *pos, uint32_t *cap)
 {
     const looper_t *l = st;
@@ -233,10 +223,11 @@ static void loop_process(void *st, const pd_sample *in, pd_sample *out, unsigned
             out[i] = x;
             continue;
         }
-        if (l->gain < l->target)
-            l->gain = l->gain + step > l->target ? l->target : l->gain + step;
-        else if (l->gain > l->target)
-            l->gain = l->gain - step < l->target ? l->target : l->gain - step;
+        int32_t tg = l->held ? 0 : l->target;
+        if (l->gain < tg)
+            l->gain = l->gain + step > tg ? tg : l->gain + step;
+        else if (l->gain > tg)
+            l->gain = l->gain - step < tg ? tg : l->gain - step;
         if (!l->len || (l->gain == 0 && l->state == PD_LOOP_STOP)) {
             out[i] = x;
             continue;

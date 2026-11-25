@@ -33,6 +33,7 @@ uint8_t *sim_screen(void) { return rgba; }
 void sim_audio(uint32_t frames) { app_audio(in_buf, out_buf, frames > 1024u ? 1024u : frames); }
 void sim_keys(uint32_t down, uint32_t now) { app_keys((uint8_t)down, now); }
 void sim_volume(int32_t dir) { app_master_step(dir); }
+void sim_knob(int32_t detents, uint32_t now) { app_knob(detents, now); }   /* the PARAM knob, as the firmware calls it */
 void sim_midi(uint32_t st, uint32_t d1, uint32_t d2) { app_midi((uint8_t)st, (uint8_t)d1, (uint8_t)d2); }
 uint32_t sim_frame(uint32_t now)
 {

@@ -1,0 +1,693 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+ * Port of NU//METAL SKRATCHMASTER PRO 4.0's deck (FM-1) to Pendel; Pendel: Copyright (C) 2026 Leo Kuroshita
+ * (@kurogedelic), Hügelton Instruments. */
+#include "pd_deck.h"
+#include "pd_adpcm.h"
+#include "pd_looper.h"
+
+#define DK_Q 12                                  /* the needle and its speed: Q12 samples (a 9 s record fits 31 bits) */
+#define DK_ONE (1 << DK_Q)
+#define DK_SLOTS 4                               /* decoded tape blocks kept: a scratch stays within a few */
+#define DK_RELEASE (PD_FS * 70u / 1000u)         /* no jog click for 70 ms: the hand has let go */
+#define DK_FLICK (PD_FS * 34u / 1000u)           /* the last click under 34 ms after the one before: thrown */
+#define DK_FRZ_WIN 5600u                         /* the freeze's sliver: 127 ms */
+#define DK_FADER_SH 3                            /* the crossfader's slew a sample: ~0.2 ms */
+#define DK_HAND_MAX (PD_FS << DK_Q)              /* the hand leads the needle by at most a second */
+
+typedef char dk_len_fits[(uint32_t)PD_FS * PD_LOOPER_SECONDS < 450000u ? 1 : -1];   /* Q12 positions stay in int32 */
+
+static const char *const DECK_NAMES[PD_DECK_PARAMS] = { "Deck Level", "Reach", "Torque", "Drop", "Pitch", "Jog" };
+
+const char *const PD_TECH_NAME[PD_TECHS] = { "BABY", "DRAG", "STAB", "FORWARD", "BACKWARD", "CHIRP", "TRANSFORM",
+    "TEAR", "FLARE", "2-CLICK", "ORBIT", "CRAB", "TWIDDLE", "TAZER", "SCRIBBLE", "HYDROPLANE", "LASER", "COMBO" };
+
+/* ------------------------------------------------------------------------------------------- the scores --- */
+/* The record's motion as key points (tick, where in the REACH 0..100, how it gets there: e = eased like a hand,
+ * l = linear, i = accelerating) and the crossfader's open stretches (from tick, to tick). 64 ticks a beat; a
+ * technique is 1 or 2 beats and loops while held. As NU//METAL SKRATCHMASTER PRO 4.0. */
+#define NTECH PD_TECH_COMBO
+#define KP_END 255
+static const uint8_t KP_BABY[] = { 0, 0, 'e', 16, 100, 'e', 32, 0, 'e', 48, 100, 'e', 64, 0, 'e', KP_END };
+static const uint8_t KP_SLOW[] = { 0, 0, 'e', 32, 100, 'e', 64, 0, 'e', KP_END };
+static const uint8_t KP_DRAG[] = { 0, 0, 'e', 64, 100, 'e', 128, 0, 'e', KP_END };
+static const uint8_t KP_STAB[] = { 0, 0, 'e', 5, 70, 'l', 16, 70, 'e', 28, 0, 'e', 32, 0, 'e', 37, 70, 'l', 48, 70, 'e',
+                                   60, 0, 'e', 64, 0, 'e', KP_END };
+static const uint8_t KP_TEAR[] = { 0, 0, 'e', 22, 100, 'e', 34, 50, 'e', 42, 50, 'e', 56, 0, 'e', 64, 0, 'e', KP_END };
+static const uint8_t KP_HYDRO[] = { 0, 0, 'l', 54, 90, 'l', 56, 90, 'e', 63, 0, 'e', 64, 0, 'e', KP_END };
+static const uint8_t KP_LASER[] = { 0, 0, 'e', 14, 100, 'i', 16, 100, 'e', 30, 0, 'e', 32, 0, 'e', 46, 100, 'i', 48, 100,
+                                    'e', 62, 0, 'e', 64, 0, 'e', KP_END };
+#define OPEN_ALL ((const uint8_t *)0)
+static const uint8_t FD_FWD[] = { 0, 16, 32, 48, KP_END };
+static const uint8_t FD_BACK[] = { 16, 32, 48, 64, KP_END };
+static const uint8_t FD_STAB[] = { 0, 6, 32, 38, KP_END };
+static const uint8_t FD_CHIRP[] = { 0, 12, 20, 44, 52, 64, KP_END };
+static const uint8_t FD_TRANS[] = { 0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, KP_END };
+static const uint8_t FD_FLARE[] = { 0, 14, 18, 46, 50, 64, KP_END };
+static const uint8_t FD_FLARE2[] = { 0, 9, 12, 20, 23, 41, 44, 52, 55, 64, KP_END };
+static const uint8_t FD_ORBIT[] = { 0, 7, 9, 23, 25, 39, 41, 55, 57, 64, KP_END };
+static const uint8_t FD_CRAB[] = { 2, 4, 5, 7, 8, 10, 11, 13, 18, 20, 21, 23, 24, 26, 27, 29,
+                                   34, 36, 37, 39, 40, 42, 43, 45, 50, 52, 53, 55, 56, 58, 59, 61, KP_END };
+static const uint8_t FD_TWID[] = { 2, 5, 7, 10, 18, 21, 23, 26, 34, 37, 39, 42, 50, 53, 55, 58, KP_END };
+static const uint8_t FD_TAZER[] = { 1, 3, 4, 6, 7, 9, 23, 25, 26, 28, 29, 31, 43, 45, 46, 48, 49, 51, KP_END };
+static const uint8_t FD_HYDRO[] = { 0, 55, KP_END };
+static const uint8_t FD_LASER[] = { 0, 15, 32, 47, KP_END };
+typedef struct { const uint8_t *kp, *fd; uint8_t beats, wig_n, wig_a; } tech_t;   /* wiggle: cycles a beat, % of reach */
+static const tech_t TECH[NTECH] = {
+    { KP_BABY, OPEN_ALL, 1, 0, 0 },  { KP_DRAG, OPEN_ALL, 2, 0, 0 },  { KP_STAB, FD_STAB, 1, 0, 0 },
+    { KP_BABY, FD_FWD, 1, 0, 0 },    { KP_BABY, FD_BACK, 1, 0, 0 },   { KP_BABY, FD_CHIRP, 1, 0, 0 },
+    { KP_SLOW, FD_TRANS, 1, 0, 0 },  { KP_TEAR, OPEN_ALL, 1, 0, 0 },  { KP_SLOW, FD_FLARE, 1, 0, 0 },
+    { KP_SLOW, FD_FLARE2, 1, 0, 0 }, { KP_BABY, FD_ORBIT, 1, 0, 0 },  { KP_BABY, FD_CRAB, 1, 0, 0 },
+    { KP_BABY, FD_TWID, 1, 0, 0 },   { KP_TEAR, FD_TAZER, 1, 0, 0 },  { KP_SLOW, OPEN_ALL, 1, 16, 9 },
+    { KP_HYDRO, FD_HYDRO, 1, 24, 4 }, { KP_LASER, FD_LASER, 1, 0, 0 },
+};
+#define NPHRASE 8
+static const uint8_t PHRASE[NPHRASE][4] = {     /* COMBO: routines of four, the last one the flourish */
+    { PD_TECH_BABY, PD_TECH_CHIRP, PD_TECH_FLARE, PD_TECH_CRAB },
+    { PD_TECH_STAB, PD_TECH_STAB, PD_TECH_TRANS, PD_TECH_TEAR },
+    { PD_TECH_CHIRP, PD_TECH_FLARE2, PD_TECH_ORBIT, PD_TECH_TAZER },
+    { PD_TECH_FWD, PD_TECH_BACK, PD_TECH_SCRIBBLE, PD_TECH_FLARE },
+    { PD_TECH_TEAR, PD_TECH_CHIRP, PD_TECH_TWIDDLE, PD_TECH_LASER },
+    { PD_TECH_DRAG, PD_TECH_ORBIT, PD_TECH_CRAB, PD_TECH_CRAB },
+    { PD_TECH_HYDRO, PD_TECH_FWD, PD_TECH_FLARE2, PD_TECH_TWIDDLE },
+    { PD_TECH_BABY, PD_TECH_TRANS, PD_TECH_CHIRP, PD_TECH_TAZER },
+};
+
+static uint32_t tech_fd[NTECH][4];              /* the fader as bits, a tick each (128 ticks = 2 beats) */
+static uint8_t tech_clicks[NTECH];              /* 1: the fader moves (HAMSTER reverses it), 0: open throughout */
+static uint8_t tech_built;
+
+static void build_tech(void)
+{
+    for (unsigned k = 0; k < NTECH; k++) {
+        const uint8_t *f = TECH[k].fd;
+        tech_clicks[k] = f != OPEN_ALL;
+        for (unsigned j = 0; j < 4u; j++)
+            tech_fd[k][j] = f ? 0u : ~0u;
+        if (f)
+            for (; f[0] != KP_END; f += 2)
+                for (unsigned a = f[0]; a < f[1] && a < 128u; a++)
+                    tech_fd[k][a >> 5] |= 1u << (a & 31u);
+        if (TECH[k].beats == 1u) {
+            tech_fd[k][2] = tech_fd[k][0];
+            tech_fd[k][3] = tech_fd[k][1];
+        }
+    }
+    tech_built = 1;
+}
+
+static int32_t bump(int32_t u)                  /* 0..32767 -> 0..32767, (1 - cos) / 2: a hand's turn */
+{
+    return (32767 - pd_sine(((uint32_t)u << 16) + 0x40000000u)) >> 1;
+}
+
+unsigned pd_deck_tech_beats(unsigned t) { return t < NTECH ? TECH[t].beats : 1u; }
+
+int32_t pd_deck_tech_pos(unsigned t, uint32_t ph)
+{
+    if (t >= NTECH)
+        return 0;
+    const uint8_t *k = TECH[t].kp;
+    const int32_t tq = (int32_t)(ph >> 6);      /* ticks, Q4 */
+    int32_t p;
+    while (k[3] != KP_END && (int32_t)k[3] << 4 <= tq)
+        k += 3;
+    if (k[3] == KP_END)
+        p = k[1] * 327;
+    else {
+        const int32_t t0 = (int32_t)k[0] << 4, t1 = (int32_t)k[3] << 4, p0 = k[1] * 327, p1 = k[4] * 327;
+        int32_t u = t1 > t0 ? (tq - t0) * 32767 / (t1 - t0) : 32767;
+        u = pd_clamp(u, 0, 32767);
+        if (k[5] == 'e')
+            u = bump(u);
+        else if (k[5] == 'i')
+            u = (u * u) >> 15;
+        p = p0 + (((p1 - p0) * u) >> 15);
+    }
+    if (TECH[t].wig_n) {                        /* SCRIBBLE, HYDROPLANE: the tensed arm, the finger's judder */
+        const uint32_t w = (ph * TECH[t].wig_n) & 0xFFFFu;
+        const int32_t tri = w < 32768u ? (int32_t)w - 16384 : 49151 - (int32_t)w;
+        p += tri * TECH[t].wig_a / 50;
+    }
+    return pd_clamp(p, 0, 32767);
+}
+
+unsigned pd_deck_tech_open(unsigned t, uint32_t ph, int hamster)
+{
+    if (t >= NTECH)
+        return 1;
+    if (!tech_built)
+        build_tech();
+    const uint32_t tick = (ph >> 10) & 127u, o = tech_fd[t][tick >> 5] >> (tick & 31u) & 1u;
+    return tech_clicks[t] && hamster ? o ^ 1u : o;
+}
+
+/* ------------------------------------------------------------------------------------------- the deck --- */
+static const uint16_t PITCH[25] = {   /* 2^(semitone / 12), 32768 = 1x */
+    16384, 17358, 18390, 19484, 20643, 21870, 23170, 24548, 26008, 27554, 29193, 30929,
+    32767, 34716, 36781, 38968, 41285, 43740, 46341, 49097, 52016, 55109, 58386, 61858, 65535 };
+static const uint8_t TORQUE_SH[4] = { 10, 8, 6, 0 };   /* the motor pulling the record to speed, a block (0: at once) */
+static const uint16_t BRAKE_MS[4] = { 1600, 1200, 900, 600 };
+
+typedef struct {
+    void *looper;
+    int16_t cache[DK_SLOTS][PD_LOOPER_BLOCK];
+    int32_t tag[DK_SLOTS];
+    uint32_t last_slot, next_slot;
+    uint32_t len, beat_set;
+    int32_t pos, rate;                          /* Q12: the needle (0 .. len), its speed a frame */
+    int32_t hand;                               /* Q12: how far the hand leads the needle */
+    int32_t anchor;                             /* Q12: a technique's spot on the record */
+    int32_t frz, frz_off;                       /* Q12: the freeze's start, the needle in it */
+    int32_t mot, brake_r;                       /* the motor's speed; the brake's speed in Q20 */
+    uint32_t mode, sel, tech, phrase, pstep;
+    uint32_t ph, phacc, pending, last16, bar_last;
+    uint32_t since, flick_dt;
+    int32_t flick;                              /* Q12: the record's speed at the last jog click */
+    int32_t fader, tame1, tame2, tame_k, dcz;
+    uint32_t angle, rng;
+    int32_t level, motor, jog_gain;
+    uint32_t reach, torque, drop;
+    uint8_t cut, hamster, gate;
+    /* the mailbox: the main loop writes these, the audio block takes them at its start (each one word) */
+    volatile int32_t jog_total;
+    volatile uint32_t spin_n, brake_n;
+    volatile uint8_t scr_req, frz_req, cut_req;
+    int32_t jog_seen;
+    uint32_t spin_seen, brake_seen, pend_n;
+    uint8_t scr_on, frz_on, cut_on;
+} deck_t;
+
+static int32_t wrapq(int32_t p, int32_t L)
+{
+    while (p < 0)
+        p += L;
+    while (p >= L)
+        p -= L;
+    return p;
+}
+
+static int32_t shortest(int32_t d, int32_t L)   /* the shorter way round the loop */
+{
+    if (d > L / 2)
+        d -= L;
+    else if (d < -L / 2)
+        d += L;
+    return d;
+}
+
+static uint32_t rnd(deck_t *d, uint32_t n)
+{
+    d->rng = d->rng * 1664525u + 1013904223u;
+    return (d->rng >> 8) % n;
+}
+
+/* sample i of the tape (i < len), from a decoded block */
+static int32_t rd(deck_t *d, const pd_loop_view *v, uint32_t i)
+{
+    const int32_t b = (int32_t)(i / PD_LOOPER_BLOCK);
+    uint32_t s = d->last_slot;
+    if (d->tag[s] != b) {
+        for (s = 0; s < DK_SLOTS && d->tag[s] != b; s++)
+            ;
+        if (s == DK_SLOTS) {
+            s = d->next_slot;
+            d->next_slot = (s + 1u) % DK_SLOTS;
+            pd_adpcm a = { v->bpred[b], v->bidx[b] };
+            const uint32_t n0 = (uint32_t)b * PD_LOOPER_BLOCK, n = v->len - n0 < PD_LOOPER_BLOCK ? v->len - n0 : PD_LOOPER_BLOCK;
+            uint32_t j = 0;
+            for (; j < n; j++)
+                d->cache[s][j] = (int16_t)pd_adpcm_step(&a, pd_adpcm_get(v->codes, n0 + j));
+            for (; j < PD_LOOPER_BLOCK; j++)
+                d->cache[s][j] = 0;
+            d->tag[s] = b;
+        }
+        d->last_slot = s;
+    }
+    return d->cache[s][i % PD_LOOPER_BLOCK];
+}
+
+static void flush(deck_t *d)
+{
+    for (unsigned s = 0; s < DK_SLOTS; s++)
+        d->tag[s] = -1;
+}
+
+static uint32_t beat_of(const deck_t *d)        /* the set beat, or the loop halved until it is a beat of 70..140 BPM */
+{
+    if (d->beat_set)
+        return d->beat_set;
+    uint32_t b = d->len;
+    while (b > PD_FS * 6u / 7u)
+        b >>= 1;
+    return b < 64u ? 64u : b;
+}
+
+static uint32_t stroke(const deck_t *d) { return (2600u + d->reach * 800u) * 4u; }   /* REACH: 0.24 .. 0.75 s of record */
+
+static void pick_tech(deck_t *d)
+{
+    if (d->sel == PD_TECH_COMBO) {
+        d->phrase = rnd(d, NPHRASE);
+        d->pstep = 0;
+        d->tech = PHRASE[d->phrase][0];
+    } else
+        d->tech = d->sel;
+}
+
+/* the deck lets go of the record: GRID, the loop is where the beat is; FREE, the motor takes it from here */
+static void let_go(deck_t *d)
+{
+    if (d->drop == PD_DROP_FREE) {
+        d->mot = d->rate;
+        d->mode = PD_DK_MOTOR;
+    } else
+        d->mode = d->cut ? PD_DK_FOLLOW : PD_DK_OFF;
+}
+
+static void deck_set(void *st, unsigned id, int32_t v)
+{
+    deck_t *d = st;
+    v = pd_clamp(v, 0, PD_PARAM_MAX);
+    switch (id) {
+    case PD_DECK_LEVEL: d->level = v; break;
+    case PD_DECK_REACH: d->reach = (uint32_t)v * 8u / 32768u; break;
+    case PD_DECK_TORQUE: d->torque = (uint32_t)v * 4u / 32768u; break;
+    case PD_DECK_DROP: d->drop = v < 16384 ? PD_DROP_GRID : PD_DROP_FREE; break;
+    case PD_DECK_PITCH: {
+        const int32_t semi = (v * 24 + 16384) / 32768;   /* 0..24: -12..+12 */
+        d->motor = (int32_t)(((uint32_t)PITCH[semi] * DK_ONE) >> 15);
+        break;
+    }
+    case PD_DECK_JOG: d->jog_gain = 300 + v * 1200 / 32767; break;   /* samples a click: 300 .. 1500 */
+    default: break;
+    }
+}
+
+static void deck_reset(void *st)
+{
+    deck_t *d = st;
+    flush(d);
+    d->len = 0;
+    d->mode = PD_DK_OFF;
+    d->pos = d->rate = d->hand = d->fader = d->tame1 = d->tame2 = d->dcz = 0;
+    d->tame_k = 16384;
+    d->pending = 0;
+    d->cut = 0;
+    if (d->looper)
+        pd_looper_hold(d->looper, 0);
+}
+
+static void deck_init(void *st, void *mem, uint32_t sr)
+{
+    deck_t *d = st;
+    (void)mem;
+    (void)sr;
+    if (!tech_built)
+        build_tech();
+    d->rng = 0x13579BDFu;
+    d->sel = d->tech = PD_TECH_BABY;
+    deck_set(d, PD_DECK_LEVEL, PD_PARAM_MAX);
+    deck_set(d, PD_DECK_REACH, 3 * 4096 + 2048);
+    deck_set(d, PD_DECK_TORQUE, 2 * 8192 + 4096);
+    deck_set(d, PD_DECK_DROP, 0);
+    deck_set(d, PD_DECK_PITCH, 16384);
+    deck_set(d, PD_DECK_JOG, 10000);
+    deck_reset(d);
+}
+
+void pd_deck_attach(void *st, void *looper) { ((deck_t *)st)->looper = looper; }
+void pd_deck_set_beat(void *st, uint32_t samples) { ((deck_t *)st)->beat_set = samples; }
+uint32_t pd_deck_beat(const void *st)
+{
+    const deck_t *d = st;
+    return d->len ? beat_of(d) : 0;
+}
+
+static void do_jog(deck_t *d, int32_t clicks)
+{
+    if (!clicks || !d->len)
+        return;
+    if (d->mode != PD_DK_HAND) {
+        d->hand = 0;
+        d->mode = PD_DK_HAND;
+        d->pending = 0;
+    }
+    const uint32_t dt = d->since, fast = PD_FS / 10u;   /* a flick under 100 ms a click moves it up to 5x as far */
+    int32_t g = d->jog_gain;
+    if (dt < fast)
+        g += (int32_t)((uint32_t)g * 4u * (fast - dt) / fast);
+    const int32_t move = clicks * g;
+    d->hand = pd_clamp(d->hand + move * DK_ONE, -(int32_t)DK_HAND_MAX, (int32_t)DK_HAND_MAX);
+    d->flick = move * DK_ONE / (int32_t)(dt < 32u ? 32u : dt);
+    d->flick_dt = dt;
+    d->since = 0;
+}
+
+static void do_scratch(deck_t *d, int on)
+{
+    if (on) {
+        if (!d->len)
+            return;
+        d->mode = PD_DK_SCR;
+        d->pending = 1;                         /* it rides the loop until the next 16th, then the technique */
+        d->pend_n = 0;
+        d->last16 = ~0u;
+        pick_tech(d);
+    } else if (d->mode == PD_DK_SCR)
+        let_go(d);
+}
+
+void pd_deck_technique(void *st, unsigned t) { ((deck_t *)st)->sel = t < PD_TECHS ? t : PD_TECH_BABY; }
+unsigned pd_deck_get_technique(const void *st) { return ((const deck_t *)st)->sel; }
+
+static void do_backspin(deck_t *d)
+{
+    if (!d->len)
+        return;
+    d->mode = PD_DK_SPIN;
+    d->rate = -14 * d->motor;
+    d->pending = 0;
+}
+
+static void do_brake(deck_t *d)
+{
+    if (!d->len)
+        return;
+    if (d->mode == PD_DK_BRAKE || d->mode == PD_DK_WAIT) {   /* the power back on */
+        d->rate = d->mode == PD_DK_BRAKE ? d->rate : 0;
+        let_go(d);
+        return;
+    }
+    if (d->mode == PD_DK_OFF || d->mode == PD_DK_FOLLOW)
+        d->rate = d->motor;
+    d->brake_r = (d->rate > 0 ? d->rate : 0) * 256;
+    d->mode = PD_DK_BRAKE;
+    d->pending = 0;
+}
+
+static void do_freeze(deck_t *d, int on)
+{
+    if (on) {
+        if (!d->len)
+            return;
+        d->frz = d->pos;
+        d->frz_off = 0;
+        d->mode = PD_DK_FRZ;
+        d->pending = 0;
+    } else if (d->mode == PD_DK_FRZ) {
+        d->rate = d->motor;
+        let_go(d);
+    }
+}
+
+static void do_cut(deck_t *d, int on)
+{
+    d->cut = (uint8_t)(on != 0);
+    if (on && d->mode == PD_DK_OFF && d->len)
+        d->mode = PD_DK_FOLLOW;
+    else if (!on && d->mode == PD_DK_FOLLOW)
+        d->mode = PD_DK_OFF;
+}
+
+void pd_deck_jog(void *st, int32_t clicks) { ((deck_t *)st)->jog_total += clicks; }
+void pd_deck_scratch(void *st, int on) { ((deck_t *)st)->scr_req = (uint8_t)(on != 0); }
+void pd_deck_backspin(void *st) { ((deck_t *)st)->spin_n++; }
+void pd_deck_brake(void *st) { ((deck_t *)st)->brake_n++; }
+void pd_deck_freeze(void *st, int on) { ((deck_t *)st)->frz_req = (uint8_t)(on != 0); }
+void pd_deck_cut(void *st, int on) { ((deck_t *)st)->cut_req = (uint8_t)(on != 0); }
+
+/* the requests since the last block, in the order a player would make them */
+static void take_mail(deck_t *d)
+{
+    const int32_t j = d->jog_total;
+    if (d->cut_req != d->cut_on) {
+        d->cut_on = d->cut_req;
+        do_cut(d, d->cut_on);
+    }
+    if (d->scr_req != d->scr_on) {
+        d->scr_on = d->scr_req;
+        do_scratch(d, d->scr_on);
+    }
+    if (d->frz_req != d->frz_on) {
+        d->frz_on = d->frz_req;
+        do_freeze(d, d->frz_on);
+    }
+    if (d->spin_n != d->spin_seen) {
+        d->spin_seen = d->spin_n;
+        do_backspin(d);
+    }
+    if (d->brake_n != d->brake_seen) {
+        d->brake_seen = d->brake_n;
+        do_brake(d);
+    }
+    if (j != d->jog_seen) {
+        do_jog(d, j - d->jog_seen);
+        d->jog_seen = j;
+    }
+}
+
+void pd_deck_hamster(void *st, int on) { ((deck_t *)st)->hamster = (uint8_t)(on != 0); }
+
+void pd_deck_get_info(const void *st, pd_deck_info *in)
+{
+    const deck_t *d = st;
+    in->mode = (uint8_t)d->mode;
+    in->tech = (uint8_t)d->tech;
+    in->gate = d->gate;
+    in->hamster = d->hamster;
+    in->fader = (uint16_t)pd_clamp(d->fader, 0, 32767);
+    in->speed = d->mode == PD_DK_OFF || d->mode == PD_DK_WAIT ? (d->len ? DK_ONE : 0) : d->rate;
+    in->pos = (uint32_t)(d->pos >> DK_Q);
+    in->len = d->len;
+    in->angle = d->angle;
+    in->tech_ph = d->mode == PD_DK_SCR && !d->pending ? d->ph : 0;
+}
+
+static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned frames)
+{
+    deck_t *d = st;
+    pd_loop_view v = { 0, 0, 0, 0, 0 };
+    if (d->looper)
+        pd_looper_view(d->looper, &v);
+    if (v.len != d->len) {                      /* a new take (or none): the deck starts over on it */
+        flush(d);
+        d->len = v.len;
+        d->mode = d->cut && v.len ? PD_DK_FOLLOW : PD_DK_OFF;
+        d->pending = 0;
+    }
+    if (!d->len || !d->looper) {
+        d->jog_seen = d->jog_total;             /* moves without a record are dropped, not kept for one */
+        d->spin_seen = d->spin_n;
+        d->brake_seen = d->brake_n;
+        d->scr_on = d->scr_req;
+        d->frz_on = d->frz_req;
+        d->cut_on = d->cut_req;
+        d->cut = d->cut_on;
+        d->fader = 0;
+        for (unsigned i = 0; i < frames; i++)
+            out[i] = in[i];
+        return;
+    }
+    if (d->looper && pd_looper_state(d->looper) == PD_LOOP_OVERDUB)
+        flush(d);                               /* the tape is being written under the needle */
+    take_mail(d);
+
+    const int32_t L = (int32_t)(d->len << DK_Q);
+    const uint32_t beat = beat_of(d), bar = beat * 4u;
+    const uint32_t start = (v.pos + d->len - frames % d->len) % d->len;   /* the loop's playhead at this block's start */
+    const uint32_t in_beat = start % beat, gph = (in_beat << 8) / ((beat >> 8) + 1u);   /* where in the beat, Q16 */
+    const uint32_t s16 = start / (beat / 4u + 1u);   /* the 16th the playhead is in */
+    int32_t gate = 1;
+
+    d->since += frames;
+    if (d->mode == PD_DK_HAND && d->since > DK_RELEASE) {   /* the hand let go */
+        if (d->flick_dt < DK_FLICK && (d->flick > DK_ONE / 2 || d->flick < -DK_ONE / 2)) {
+            d->rate = pd_clamp(d->flick, -8 * DK_ONE, 8 * DK_ONE);
+            d->mode = PD_DK_THROW;
+        } else
+            let_go(d);
+    }
+
+    /* the technique's clock, in beats */
+    {
+        d->phacc += frames << 16;
+        const uint32_t inc = d->phacc / beat;
+        d->phacc -= inc * beat;
+        d->ph += inc;
+    }
+
+    switch (d->mode) {
+    case PD_DK_OFF:
+    case PD_DK_FOLLOW:                          /* the needle on the loop's playhead */
+        d->pos = (int32_t)(start << DK_Q);
+        d->rate = DK_ONE;
+        gate = d->mode == PD_DK_FOLLOW;
+        break;
+    case PD_DK_SCR: {
+        if (d->pending) {                       /* riding the loop until the 16th comes */
+            d->pend_n += frames;                /* (a stopped loop's playhead does not move: then a 16th of time) */
+            if ((s16 != d->last16 && d->last16 != ~0u) || d->pend_n > beat / 4u) {
+                d->pending = 0;
+                d->ph = 0;
+                d->phacc = 0;
+                d->anchor = (int32_t)(start << DK_Q);
+            } else {
+                d->pos = (int32_t)(start << DK_Q);
+                d->rate = DK_ONE;
+                break;
+            }
+        }
+        const uint32_t tb = (uint32_t)TECH[d->tech].beats << 16;
+        if (d->ph >= tb) {
+            d->ph -= tb;
+            if (d->sel == PD_TECH_COMBO) {      /* COMBO: the routine's next move */
+                d->pstep = (d->pstep + 1u) & 3u;
+                if (!d->pstep)
+                    d->phrase = rnd(d, NPHRASE);
+                d->tech = PHRASE[d->phrase][d->pstep];
+            } else
+                d->tech = d->sel;               /* turned while held: the next loop is the new one */
+            if (d->ph >= (uint32_t)TECH[d->tech].beats << 16)
+                d->ph = 0;
+        }
+        gate = (int32_t)pd_deck_tech_open(d->tech, d->ph, d->hamster);
+        const int32_t off = (pd_deck_tech_pos(d->tech, d->ph) * (int32_t)stroke(d)) >> 15;   /* samples */
+        const int32_t target = wrapq(d->anchor + (off << DK_Q), L);
+        d->rate = shortest(target - d->pos, L) / (int32_t)frames;
+        break;
+    }
+    case PD_DK_HAND: {                          /* the record follows the hand, an eighth of the way a block */
+        const int32_t cap = 16 * d->motor;
+        int32_t mv = d->hand >> 3;
+        if (!mv && d->hand)
+            mv = d->hand;
+        d->rate = pd_clamp(mv / (int32_t)frames, -cap, cap);
+        d->hand -= d->rate * (int32_t)frames;
+        break;
+    }
+    case PD_DK_THROW:                           /* drifts back to the motor's speed */
+        d->rate += (d->motor - d->rate) >> (9u - d->torque);
+        if (d->rate - d->motor < (d->motor >> 4) && d->motor - d->rate < (d->motor >> 4)) {
+            d->rate = d->motor;
+            if (d->drop == PD_DROP_FREE)
+                pd_looper_seek(d->looper, (uint32_t)(d->pos >> DK_Q));
+            d->mode = d->cut ? PD_DK_FOLLOW : PD_DK_OFF;
+        }
+        break;
+    case PD_DK_SPIN:                            /* the backspin slows down */
+        d->rate -= d->rate >> 8;
+        if (d->rate > -(d->motor >> 3)) {
+            gate = 0;
+            if (d->drop == PD_DROP_FREE) {
+                d->mot = 0;
+                d->mode = PD_DK_MOTOR;
+            } else {
+                d->mode = PD_DK_WAIT;
+                d->bar_last = start % bar;
+            }
+        }
+        break;
+    case PD_DK_BRAKE: {                         /* the power off: slower and slower over BRAKE_MS */
+        const int32_t dec = (int32_t)(((uint32_t)d->motor << 8) * frames / (PD_FS * BRAKE_MS[d->torque & 3u] / 1000u)) + 1;
+        d->brake_r = d->brake_r > dec ? d->brake_r - dec : 0;
+        d->rate = d->brake_r >> 8;
+        if (!d->rate && d->drop == PD_DROP_GRID) {
+            d->mode = PD_DK_WAIT;
+            d->bar_last = start % bar;
+        }
+        break;
+    }
+    case PD_DK_FRZ:
+        d->rate = d->motor;
+        break;
+    case PD_DK_MOTOR: {                         /* FREE: the motor winds the record up to speed, then the loop has it */
+        const uint32_t ts = TORQUE_SH[d->torque & 3u];
+        d->mot = ts ? d->mot + ((d->motor - d->mot) >> ts) + (d->motor > d->mot) - (d->motor < d->mot) : d->motor;
+        d->rate = d->mot;
+        if (d->mot == d->motor) {
+            pd_looper_seek(d->looper, (uint32_t)(wrapq(d->pos + d->rate * (int32_t)frames, L) >> DK_Q));
+            d->mode = d->cut ? PD_DK_FOLLOW : PD_DK_OFF;
+        }
+        break;
+    }
+    case PD_DK_WAIT:                            /* silent until the bar comes round; the needle back on the playhead */
+        gate = 0;
+        d->pos = (int32_t)(start << DK_Q);
+        d->rate = DK_ONE;
+        if (start % bar < d->bar_last)
+            d->mode = d->cut ? PD_DK_FOLLOW : PD_DK_OFF;
+        else
+            d->bar_last = start % bar;
+        break;
+    default:
+        break;
+    }
+    d->last16 = s16;
+    if (d->cut && (gph >> 13) & 1u)             /* the transformer: every other 32nd shut */
+        gate = 0;
+    d->gate = (uint8_t)gate;
+    pd_looper_hold(d->looper, d->mode != PD_DK_OFF);
+
+    {   /* TAME: flat up to 1.75x, then the faster the record goes the darker (to ~2 kHz at 8x) */
+        const int32_t ar = d->rate < 0 ? -d->rate : d->rate, x = (ar > 64 * DK_ONE ? 64 * DK_ONE : ar) >> 4;   /* Q8 */
+        int32_t k = x <= 448 ? 16384 : 16384 * 448 / x;
+        if (k < 4000)
+            k = 4000;
+        d->tame_k += (k - d->tame_k) >> 1;
+    }
+
+    const int32_t ft = gate ? 32767 : 0, rate = d->rate, frz = d->mode == PD_DK_FRZ;
+    const int32_t fast = rate > DK_ONE || rate < -DK_ONE;
+    int32_t pos = d->pos, fd = d->fader;
+    for (unsigned i = 0; i < frames; i++) {
+        int32_t s = 0;
+        fd += (ft - fd) >> DK_FADER_SH;
+        if (fd || ft) {
+            const uint32_t ip = (uint32_t)(pos >> DK_Q);
+            if (fast) {                         /* a box over the samples it passed: no aliasing whine */
+                int32_t n = (rate < 0 ? -rate : rate) >> DK_Q, acc = 0;
+                if (n > 24)
+                    n = 24;
+                for (int32_t k = 0; k <= n; k++) {
+                    int32_t j = rate > 0 ? (int32_t)ip - k : (int32_t)ip + k;
+                    if (j < 0)
+                        j += (int32_t)d->len;
+                    else if (j >= (int32_t)d->len)
+                        j -= (int32_t)d->len;
+                    acc += rd(d, &v, (uint32_t)j);
+                }
+                s = acc / (n + 1);
+            } else {
+                const int32_t a = rd(d, &v, ip), b = rd(d, &v, ip + 1u < d->len ? ip + 1u : 0u);
+                s = a + (((b - a) * (pos & (DK_ONE - 1))) >> DK_Q);
+            }
+            if (frz) {                          /* soft edges on the sliver */
+                const int32_t e1 = d->frz_off >> DK_Q, e2 = (int32_t)DK_FRZ_WIN - e1, e = e1 < e2 ? e1 : e2;
+                if (e < 160)
+                    s = s * (e < 0 ? 0 : e) / 160;
+            }
+            d->tame1 += ((s - d->tame1) * d->tame_k) >> 14;
+            d->tame2 += ((d->tame1 - d->tame2) * d->tame_k) >> 14;
+            s = (d->tame2 * fd) >> 15;
+        }
+        d->dcz += s - (d->dcz >> 10);           /* a still record is silence, not a step (Q10: it settles to 0) */
+        out[i] = in[i] + pd_mulq15(pd_clamp(s - (d->dcz >> 10), -32767, 32767), d->level);
+        if (frz) {
+            d->frz_off += rate;
+            if (d->frz_off >= (int32_t)(DK_FRZ_WIN << DK_Q))
+                d->frz_off -= (int32_t)(DK_FRZ_WIN << DK_Q);
+            if (d->frz_off < 0)
+                d->frz_off += (int32_t)(DK_FRZ_WIN << DK_Q);
+            pos = wrapq(d->frz + d->frz_off, L);
+        } else
+            pos = wrapq(pos + rate, L);
+    }
+    d->pos = pos;
+    d->fader = fd;
+    d->angle += (uint32_t)(d->mode == PD_DK_WAIT ? 0 : rate) * 13u * frames;   /* 33 1/3 rpm at speed */
+}
+
+const PendelDSP PD_DECK = {
+    "Deck", sizeof(deck_t), NULL, PD_DECK_PARAMS, DECK_NAMES,
+    deck_init, deck_process, deck_reset, deck_set,
+};
