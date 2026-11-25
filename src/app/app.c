@@ -943,6 +943,10 @@ static void deck_midi(uint8_t st, uint8_t d1, uint8_t d2)
  * Notes 36 .. 71 hold effects 0 .. 35 (TIME, TONE, SPACE: an MPC's pad banks A B C laid out from 36), 72 lets go of
  * everything latched; CC 20 the amount of the pad played last (absolute), CC 21 the selected effect's */
 static int8_t midi_punch_last = -1;
+/* the last MIDI message heard (any), for PUNCH's title: what an MPC actually sends */
+static volatile uint32_t midi_seen_n;
+static volatile uint8_t midi_seen[3];
+static uint32_t midi_shown_n, midi_shown_t, frame_now;
 
 static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
 {
@@ -975,6 +979,12 @@ static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
 
 void app_midi(uint8_t st, uint8_t d1, uint8_t d2)
 {
+    if (st < 0xF0u) {                                    /* (not clock / transport: they would hide the pads) */
+        midi_seen[0] = st;
+        midi_seen[1] = d1;
+        midi_seen[2] = d2;
+        midi_seen_n++;
+    }
     if (punch_midi(st, d1, d2))
         return;
     if (!APP_SOURCE_SELECT) {
@@ -1361,6 +1371,31 @@ static void fill_page(void)
         unsigned sel = ui.row[P_PUNCH], bank = sel / PD_PUNCH_BANK, held = k.punch_fx >= 0;
         mdl.title = TITLES[bank];
         mdl.title_icon = (uint8_t)(BICON[bank] + 1u);
+        if (midi_seen_n != midi_shown_n) {               /* MIDI heard: the title shows it for 3 s */
+            midi_shown_n = midi_seen_n;
+            midi_shown_t = frame_now ? frame_now : 1u;
+        }
+        if (midi_shown_t && frame_now - midi_shown_t < 3000u) {
+            static char mt[24];                          /* "CH2 NOTE 40" / "CH1 CC 20 64" / "MIDI F8" */
+            unsigned t = midi_seen[0] & 0xF0u, ch = (midi_seen[0] & 0x0Fu) + 1u;
+            char *d = put_s(mt, "CH");
+            d = put_u(d, ch);
+            if (t == 0x90u && midi_seen[2]) {
+                d = put_s(put_u(put_s(d, " NOTE "), midi_seen[1]), "");
+            } else if (t == 0x80u || t == 0x90u) {
+                d = put_s(put_u(put_s(d, " OFF "), midi_seen[1]), "");
+            } else if (t == 0xB0u) {
+                d = put_u(put_s(put_u(put_s(d, " CC "), midi_seen[1]), " "), midi_seen[2]);
+            } else {
+                static const char HX[] = "0123456789ABCDEF";
+                d = put_s(mt, "MIDI ");
+                *d++ = HX[midi_seen[0] >> 4];
+                *d++ = HX[midi_seen[0] & 15u];
+                *d = 0;
+            }
+            mdl.title = mt;
+            mdl.title_icon = IC_BEAT + 1u;
+        }
         for (r = 0; r < PD_PUNCH_BANK; r++) {
             unsigned f = bank * PD_PUNCH_BANK + r;
             int32_t v = pd_punch_get_amount(eng.punch.state, f);
@@ -1476,6 +1511,7 @@ static void fill_hold(uint32_t now)
 
 void app_frame(uint32_t now)
 {
+    frame_now = now;
     fill_hold(now);
     mdl.source = eng.source == PD_SRC_INPUT ? UI_SRC_INPUT : UI_SRC_INSTRUMENT;
     fill_loop();
