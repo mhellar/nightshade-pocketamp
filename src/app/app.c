@@ -680,6 +680,7 @@ static struct {
     int8_t punch_fx;                      /* PUNCH: the effect the push holds in (-1: none) */
 } k;
 
+static void nano_tick(void);              /* the nanoKONTROL2's << / >> held (MIDI below) */
 static int on_deck(void) { return ui.page == P_HOME && ui.home_focus == TAPE_FOCUS && deck_ready(); }
 
 static unsigned bit_index(uint8_t b) { unsigned i = 0; while (!(b & 1u)) { b >>= 1; i++; } return i; }
@@ -688,6 +689,8 @@ void app_keys(uint8_t down, uint32_t now)
 {
     uint8_t pressed = down & (uint8_t)~k.down, released = k.down & (uint8_t)~down;
     unsigned i;
+
+    nano_tick();
 
     if (pressed & APP_K_HOME) {                              /* HOME: a tap goes home (or closes MENU), a hold opens MENU */
         k.home_t0 = now;
@@ -991,6 +994,157 @@ static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
     return ui.page == P_PUNCH;                           /* on the page, the deck hears none of it */
 }
 
+/* a KORG nanoKONTROL2 (factory CCs; midi_bridge.py moves it to channel 3): eight strips of fader / knob / S M R,
+ *   1..3 EFX1..3  knob value 1, fader value 2, S on / off, M next type, R previous type
+ *   4    AMP      knob GAIN, fader LEVEL, S on / off (MODEL OFF), M next model, R previous
+ *   5    TAPE     knob the input's GAIN, fader the tape's level, S record / close / overdub, M stop, R clear (stopped)
+ *   6    DECK     knob PITCH, fader LEVEL, S the technique held, M BACKSPIN, R BRAKE
+ *   7    DECK     knob TORQUE, fader REACH, S FREEZE held, M CUT held, R HAMSTER on / off
+ *   8    MASTER   knob PUNCH's amount (the pad played last), fader the volume, S PUNCH page / HOME, M latch the
+ *                 pad played last, R let go of everything latched
+ * and the transport: REC record / close / overdub, PLAY play (stopped) or out of overdub, STOP stop, CYCLE DROP
+ * GRID / FREE, << >> held the hand turning the record back / forward, TRACK < > the technique, MARKER < > PUNCH's bank */
+#define NANO_CH 2u
+static uint8_t nano_jog;                              /* 1: << held, 2: >> held */
+static uint8_t slot_last[NSLOT];                      /* the type an EFX slot had before S turned it off */
+static uint8_t amp_last = PD_AMP_CLEAN;
+
+static void nano_slot_type(unsigned i, int dir)       /* the next / previous effect that fits in the arena */
+{
+    unsigned t = type_index(i);
+    for (unsigned n = 1; n < NTYPES; n++) {
+        t = (t + NTYPES + (unsigned)dir) % NTYPES;
+        if (SLOT_TYPES[t] != SK_OFF && !slot_set(i, SLOT_TYPES[t]))
+            return;
+    }
+}
+
+static int nano_midi(uint8_t st, uint8_t d1, uint8_t d2)
+{
+    if ((st & 0x0Fu) != NANO_CH || (st & 0xF0u) != 0xB0u)
+        return (st & 0x0Fu) == NANO_CH;
+    int32_t v = (int32_t)d2 * PD_PARAM_MAX / 127;
+    unsigned c = d1 & 7u, grp = d1 & ~7u;
+    int on = d2 >= 64;
+    void *dk = eng.deck.state;
+    if (d1 < 24 || (d1 >= 32 && d1 < 40) || (d1 >= 48 && d1 < 56) || (d1 >= 64 && d1 < 72)) {
+        if (c < NSLOT) {                                                  /* EFX1..3 */
+            unit_t *u = &fx_u[c];
+            if (grp == 0 || grp == 16) {
+                unsigned pi = grp == 16 ? 0u : 1u;
+                if (slot_kind[c] != SK_OFF && pi < KINDS[u->kind].np && !KINDS[u->kind].p[pi].choices)
+                    unit_set(u, pi, v);
+            } else if (on && grp == 32) {
+                if (slot_kind[c] == SK_OFF)
+                    slot_set(c, slot_last[c] ? slot_last[c] : K_DRIVE);
+                else {
+                    slot_last[c] = slot_kind[c];
+                    slot_set(c, SK_OFF);
+                }
+            } else if (on)
+                nano_slot_type(c, grp == 48 ? 1 : -1);
+        } else if (c == 3) {                                              /* AMP */
+            unit_t *u = &fx_u[AMP_SLOT];
+            unsigned m = amp_model();
+            if (grp == 0 || grp == 16)
+                unit_set(u, grp == 16 ? PD_AMP_GAIN : PD_AMP_LEVEL, v);
+            else if (on && grp == 32) {
+                if (m != PD_AMP_OFF)
+                    amp_last = (uint8_t)m;
+                unit_set(u, PD_AMP_MODEL, m != PD_AMP_OFF ? PD_AMP_OFF : amp_last);
+            } else if (on) {
+                m = m == PD_AMP_OFF ? amp_last : m;
+                m = grp == 48 ? m % (PD_AMP_MODELS - 1u) + 1u : (m + PD_AMP_MODELS - 3u) % (PD_AMP_MODELS - 1u) + 1u;
+                unit_set(u, PD_AMP_MODEL, (int32_t)m);
+            }
+        } else if (c == 4) {                                              /* TAPE */
+            int ls = pd_looper_state(eng.looper.state);
+            if (grp == 16)
+                unit_set(&input_u, PD_IN_GAIN, v / 2);                     /* 0 .. 4x */
+            else if (grp == 0) {
+                ui.loop_level = v;
+                eng.looper.dsp->set_param(eng.looper.state, PD_LOOP_LEVEL, v);
+            } else if (on && grp == 32)
+                pd_looper_press(eng.looper.state);
+            else if (on && grp == 48 && ls != PD_LOOP_EMPTY && ls != PD_LOOP_STOP)
+                pd_looper_stop(eng.looper.state);
+            else if (on && grp == 64 && (ls == PD_LOOP_STOP || ls == PD_LOOP_EMPTY))
+                pd_looper_clear(eng.looper.state);
+        } else if (c == 5) {                                              /* DECK */
+            if (grp == 0 || grp == 16)
+                eng.deck.dsp->set_param(dk, grp == 16 ? PD_DECK_PITCH : PD_DECK_LEVEL, v);
+            else if (grp == 32)
+                pd_deck_scratch(dk, on && deck_ready());
+            else if (on && grp == 48 && deck_ready())
+                pd_deck_backspin(dk);
+            else if (on && grp == 64 && deck_ready())
+                pd_deck_brake(dk);
+        } else if (c == 6) {                                              /* DECK */
+            if (grp == 0 || grp == 16)
+                eng.deck.dsp->set_param(dk, grp == 16 ? PD_DECK_TORQUE : PD_DECK_REACH, v);
+            else if (grp == 32)
+                pd_deck_freeze(dk, on);
+            else if (grp == 48)
+                pd_deck_cut(dk, on);
+            else if (on)
+                pd_deck_hamster(dk, midi_ham ^= 1u);
+        } else {                                                          /* MASTER, PUNCH */
+            if (grp == 0)
+                ui.master = eng.master = v;
+            else if (!eng.punch.dsp)
+                ;
+            else if (grp == 16) {
+                if (midi_punch_last >= 0)
+                    pd_punch_amount(eng.punch.state, (unsigned)midi_punch_last, v);
+            } else if (on && grp == 32)
+                go(ui.page == P_PUNCH ? P_HOME : P_PUNCH);
+            else if (on && grp == 48 && midi_punch_last >= 0)
+                pd_punch_latch(eng.punch.state, (unsigned)midi_punch_last,
+                               !pd_punch_is_latched(eng.punch.state, (unsigned)midi_punch_last));
+            else if (on && grp == 64)
+                pd_punch_unlatch_all(eng.punch.state);
+        }
+        return 1;
+    }
+    if (!on) {
+        if (d1 == 43 || d1 == 44)
+            nano_jog = 0;
+        return 1;
+    }
+    switch (d1) {
+    case 45: pd_looper_press(eng.looper.state); break;                    /* REC */
+    case 41: {                                                            /* PLAY */
+        int ls = pd_looper_state(eng.looper.state);
+        if (ls == PD_LOOP_STOP || ls == PD_LOOP_OVERDUB)
+            pd_looper_press(eng.looper.state);
+        break;
+    }
+    case 42: pd_looper_stop(eng.looper.state); break;                     /* STOP */
+    case 46: eng.deck.dsp->set_param(dk, PD_DECK_DROP, (midi_drop ^= 1u) ? PD_PARAM_MAX : 0); break;
+    case 43: nano_jog = 1; break;
+    case 44: nano_jog = 2; break;
+    case 58: case 59: {                                                   /* TRACK < > */
+        int32_t t = (int32_t)pd_deck_get_technique(dk) + (d1 == 59 ? 1 : -1);
+        pd_deck_technique(dk, (unsigned)((t + PD_TECHS) % PD_TECHS));
+        break;
+    }
+    case 61: case 62:                                                     /* MARKER < > */
+        if (eng.punch.dsp && k.punch_fx < 0) {
+            unsigned b = (ui.row[P_PUNCH] / PD_PUNCH_BANK + (d1 == 62 ? 1u : PD_PUNCH_BANKS - 1u)) % PD_PUNCH_BANKS;
+            ui.row[P_PUNCH] = (uint8_t)(b * PD_PUNCH_BANK + ui.row[P_PUNCH] % PD_PUNCH_BANK);
+        }
+        break;
+    }
+    return 1;
+}
+
+/* every ~10 ms: << / >> held turn the record */
+static void nano_tick(void)
+{
+    if (nano_jog && deck_ready())
+        pd_deck_jog(eng.deck.state, nano_jog == 2 ? 1 : -1);
+}
+
 void app_midi(uint8_t st, uint8_t d1, uint8_t d2)
 {
     if (st < 0xF0u) {                                    /* (not clock / transport: they would hide the pads) */
@@ -999,7 +1153,7 @@ void app_midi(uint8_t st, uint8_t d1, uint8_t d2)
         midi_seen[2] = d2;
         midi_seen_n++;
     }
-    if (punch_midi(st, d1, d2))
+    if (nano_midi(st, d1, d2) || punch_midi(st, d1, d2))
         return;
     if (!APP_SOURCE_SELECT) {
         deck_midi(st, d1, d2);                   /* no synthesizer to play: the notes play the deck */

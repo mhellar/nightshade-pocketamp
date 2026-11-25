@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""MPC -> Mac -> Pocket AMP: forwards MIDI from a controller (the MPC on USB) to the Pocket AMP ("USB Composite
-Device" / "Pendel") and prints what each pad sends, so PUNCH can be mapped to it.
+"""Controllers -> Mac -> Pocket AMP: forwards MIDI from every controller on this Mac (the MPC, a nanoKONTROL2) to the
+Pocket AMP ("Pendel" / "USB Composite Device") and prints what each sends.
 
   midi_bridge.py              forward from every input that is not the Pocket AMP (clock / active sense not printed)
   midi_bridge.py --list       show the ports
-  midi_bridge.py --ch2        also force every note / CC onto channel 2 (PUNCH from any page)
-Ctrl-C stops it."""
+  midi_bridge.py --ch2        also force the pads' notes / CCs onto channel 2 (PUNCH from any page)
+A nanoKONTROL always goes to channel 3 (app.c: nano_midi). Devices plugged in later are picked up. Ctrl-C stops it."""
 import sys
 import time
 
@@ -28,33 +28,37 @@ def main():
     amp = [n for n in outs if is_amp(n)]
     if not amp:
         sys.exit(f"no Pocket AMP among the MIDI outputs {outs}: is it plugged into this Mac?")
-    srcs = [n for n in ins if not is_amp(n)]
-    if not srcs:
-        print("waiting for the MPC (plug it into this Mac by USB-B) ...", flush=True)
-    while not srcs:
-        time.sleep(1)
-        srcs = [n for n in mido.get_input_names() if not is_amp(n)]
     force = "--ch2" in sys.argv
     out = mido.open_output(amp[0])
-    print(f"{', '.join(srcs)}  ->  {amp[0]}" + ("  (notes and CCs moved to channel 2)" if force else ""), flush=True)
+    print(f"-> {amp[0]}  (nanoKONTROL on channel 3" + (", pads on channel 2)" if force else ")"), flush=True)
 
     def fwd(name):
+        ch = 2 if "nanoKONTROL" in name else 1 if force else None
+
         def cb(m):
-            if force and hasattr(m, "channel"):
-                m = m.copy(channel=1)
+            if ch is not None and hasattr(m, "channel"):
+                m = m.copy(channel=ch)
             out.send(m)
-            if m.type in ("note_on", "note_off", "control_change", "program_change", "pitchwheel", "aftertouch",
-                          "polytouch"):
+            if m.type in ("note_on", "note_off", "control_change", "program_change", "pitchwheel", "aftertouch"):
                 print(f"{name[:24]:24}  {m}", flush=True)
         return cb
 
-    ports = [mido.open_input(n, callback=fwd(n)) for n in srcs]
+    ports = {}
     try:
-        while True:
+        while True:                       # devices come and go: open each new one, drop the ones unplugged
+            now = [n for n in mido.get_input_names() if not is_amp(n)]
+            for n in now:
+                if n not in ports:
+                    ports[n] = mido.open_input(n, callback=fwd(n))
+                    print(f"+ {n}", flush=True)
+            for n in list(ports):
+                if n not in now:
+                    ports.pop(n).close()
+                    print(f"- {n}", flush=True)
             time.sleep(1)
     except KeyboardInterrupt:
         pass
-    for p in ports:
+    for p in ports.values():
         p.close()
     out.close()
 
