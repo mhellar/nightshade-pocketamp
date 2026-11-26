@@ -226,6 +226,40 @@ void pd_ladder_process(pd_ladder *l, const pd_sample *in, pd_sample *out, unsign
     }
 }
 
+void pd_tb_set(pd_tb *f, int32_t cutoff, int32_t resonance)
+{
+    int64_t g = cutoff_g(cutoff), G = div_q30((uint32_t)g, (uint32_t)(g + (1 << 24)));
+    int64_t G2 = (G * G) >> 30, G3 = (G2 * G) >> 30, G4 = (G3 * G) >> 30, H = (1 << 30) - G;
+    int64_t gh = cutoff_g(9525), Gh = div_q30((uint32_t)gh, (uint32_t)(gh + (1 << 24)));   /* 150 Hz */
+    int64_t k = (int64_t)pd_clamp(resonance, 0, PD_PARAM_MAX) * 14746 / 32767;            /* 0 .. 3.6, Q12 */
+    f->g = (int32_t)G;
+    f->g4 = (int32_t)G4;
+    f->c[0] = (int32_t)((G3 * H) >> 30);
+    f->c[1] = (int32_t)((G2 * H) >> 30);
+    f->c[2] = (int32_t)((G * H) >> 30);
+    f->c[3] = (int32_t)H;
+    f->ghp = (int32_t)Gh;
+    f->kk = (int32_t)((k * ((1 << 30) - Gh)) >> 30);
+    f->inv = div_q30(1u << 26, (uint32_t)((1 << 26) + ((f->kk * G4) >> 16)));
+}
+
+/* the feedback is k HP(y4) = kk (y4 - hp) with hp the high-pass's state: still linear in y4, so solved as the ladder's */
+void pd_tb_process(pd_tb *f, const pd_sample *in, pd_sample *out, unsigned frames)
+{
+    int64_t G = f->g, kk = f->kk;
+    for (unsigned i = 0; i < frames; i++) {
+        int64_t x = (int64_t)F_IN(in[i]) + ((kk * f->hp) >> 12);
+        int64_t s = (int64_t)f->c[0] * f->s[0] + (int64_t)f->c[1] * f->s[1] + (int64_t)f->c[2] * f->s[2]
+                  + (int64_t)f->c[3] * f->s[3];
+        int64_t y4 = ((((int64_t)f->g4 * x + s) >> 30) * f->inv) >> 30;
+        int32_t y = sat2(x - ((kk * y4) >> 12));
+        for (int j = 0; j < 4; j++)
+            y = one_pole(&f->s[j], G, y);
+        one_pole(&f->hp, f->ghp, y);
+        out[i] = F_OUT(flim(y + ((kk * y) >> 14)));
+    }
+}
+
 void pd_sk_set(pd_sk *f, int32_t cutoff, int32_t resonance)
 {
     int64_t g = cutoff_g(cutoff), G = div_q30((uint32_t)g, (uint32_t)(g + (1 << 24)));

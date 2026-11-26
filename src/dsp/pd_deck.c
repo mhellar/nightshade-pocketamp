@@ -356,7 +356,7 @@ static void do_scrub(deck_t *d, int32_t samples)
     }
     const uint32_t dt = d->since;
     const int64_t lim = (int64_t)d->len << DK_Q;
-    int64_t h = (int64_t)d->hand + ((int64_t)samples << DK_Q);
+    int64_t h = (int64_t)d->hand + (int64_t)samples * ((int64_t)1 << DK_Q);
     d->hand = (int32_t)(h < -lim ? -lim : h > lim ? lim : h);
     d->flick = pd_clamp(samples, -(int32_t)PD_FS, (int32_t)PD_FS) * DK_ONE / (int32_t)(dt < 32u ? 32u : dt);
     d->flick_dt = dt;

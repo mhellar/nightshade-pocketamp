@@ -89,7 +89,16 @@ void pd_engine_select(pd_engine *e, unsigned source)
 static void render_source(pd_engine *e, unsigned src, const int16_t *in, pd_sample *out, unsigned frames)
 {
     if (src == PD_SRC_INSTRUMENT) {
-        e->instrument.dsp->process(e->instrument.state, NULL, out, frames);
+        pd_sample x[PD_BLOCK];
+        const pd_sample *xi = NULL;
+        if (e->thru && in) {
+            for (unsigned i = 0; i < frames; i++)
+                x[i] = in[i];
+            if (e->buffer.dsp)
+                e->buffer.dsp->process(e->buffer.state, x, x, frames);
+            xi = x;
+        }
+        e->instrument.dsp->process(e->instrument.state, xi, out, frames);
         return;
     }
     for (unsigned i = 0; i < frames; i++)

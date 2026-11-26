@@ -62,6 +62,17 @@ typedef struct {
 void pd_ladder_set(pd_ladder *l, int32_t cutoff, int32_t resonance);
 void pd_ladder_process(pd_ladder *l, const pd_sample *in, pd_sample *out, unsigned frames);
 
+/* the bass-line low-pass: the four-pole ladder, its feedback through a high-pass (150 Hz) as the classic acid
+ * box's diode ladder has it, so the resonance thins and squelches rather than sings: it whistles at the top but
+ * never quite self-oscillates (k at most 3.6); the stages' input saturated, a little of the bass made up */
+typedef struct {
+    int32_t s[4], hp;          /* the stages; the feedback high-pass's state */
+    int32_t g4, c[4], inv, ghp, g;   /* Q30 */
+    int32_t kk;                /* Q12: k (1 - Ghp) */
+} pd_tb;
+void pd_tb_set(pd_tb *f, int32_t cutoff, int32_t resonance);
+void pd_tb_process(pd_tb *f, const pd_sample *in, pd_sample *out, unsigned frames);
+
 /* a Sallen-Key low-pass (12 dB / oct) whose feedback runs through a high-pass and a saturation, as in the
  * well-known semi-modular's; resonance 0 .. 2.0, self-oscillating at the top */
 typedef struct {

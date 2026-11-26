@@ -15,7 +15,7 @@ CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-si
           -fsanitize=address,undefined -fno-sanitize-recover=undefined \
           -Isrc/dsp -I$(BUILD)
 DSP := src/dsp/pd_core.c src/dsp/pd_osc.c src/dsp/pd_modules.c src/dsp/pd_effects.c src/dsp/pd_rack.c src/dsp/pd_looper.c \
-       src/dsp/pd_tuner.c src/dsp/pd_metro.c src/dsp/pd_deck.c src/dsp/pd_punch.c
+       src/dsp/pd_tuner.c src/dsp/pd_metro.c src/dsp/pd_deck.c src/dsp/pd_punch.c src/dsp/pd_bass.c
 
 .PHONY: test wav ui sim clean deck punch
 test: $(BUILD)/test_dsp
@@ -35,6 +35,14 @@ deck: $(BUILD)/test_deck
 
 $(BUILD)/test_punch: $(DSP) tests/test_punch.c host/wav.c $(wildcard src/dsp/*.h) host/wav.h $(BUILD)/pd_tables.h
 	$(CC) $(CFLAGS) -o $@ $(DSP) tests/test_punch.c host/wav.c -lm
+
+$(BUILD)/test_bass: $(DSP) tests/test_bass.c host/wav.c $(wildcard src/dsp/*.h) host/wav.h $(BUILD)/pd_tables.h
+	$(CC) $(CFLAGS) -o $@ $(DSP) tests/test_bass.c host/wav.c -lm
+
+# TUBE BASS (pd_bass): checks, and build/wav/bass_tour.wav
+bass: $(BUILD)/test_bass
+	mkdir -p $(BUILD)/wav
+	$(BUILD)/test_bass $(BUILD)/wav
 
 # PUNCH (pd_punch: FX//MASTER's 36 punch-in effects): checks, and the renders in build/wav/
 punch: $(BUILD)/test_punch

@@ -32,6 +32,15 @@ typedef struct {
     adpcm_t src;               /* EVOLVE: a second decoder, reading the slice moved in */
     uint32_t slice, spos, sleft;
     uint8_t smove;             /* this slice is moved in */
+    /* GRAB: the ring is the back half [rbeg, rend) */
+    uint32_t rbeg, rend, rpos, rfill;
+    adpcm_t renc;
+    volatile uint8_t roll;
+    volatile uint8_t greq;     /* asked (the app), taken by the audio */
+    uint8_t gstate;            /* 0 none, 1 fading the old loop out, 2 copying */
+    volatile uint32_t gn, gback, grpos;
+    uint32_t gsrc, gi, gel;    /* the copy: where it reads, how far, samples since asked */
+    adpcm_t gdec, genc;
 } looper_t;
 
 static uint32_t blocks(uint32_t sr) { return (sr * PD_LOOPER_SECONDS + PD_LOOPER_BLOCK - 1u) / PD_LOOPER_BLOCK; }
@@ -105,6 +114,10 @@ static void loop_reset(void *st)
     l->lp = l->flake = 0;
     l->fg = 32767;
     l->slice = l->sleft = 0;
+    l->rfill = 0;
+    l->rpos = l->rbeg;
+    l->renc.pred = l->renc.idx = 0;
+    l->greq = l->gstate = 0;
     if (!l->rng)
         l->rng = 0x5EEDu;
 }
@@ -119,12 +132,16 @@ static void loop_init(void *st, void *mem, uint32_t sr)
     l->bidx = l->codes + (l->cap + 1u) / 2u;
     l->peaks = l->bidx + nb;
     l->level = PD_PARAM_MAX;
+    l->rbeg = l->cap / 2u / PD_LOOPER_BLOCK * PD_LOOPER_BLOCK;
+    l->rend = l->rbeg + (l->cap - l->rbeg) / PD_LOOPER_BLOCK * PD_LOOPER_BLOCK;
     loop_reset(l);
 }
 
 void pd_looper_press(void *st)
 {
     looper_t *l = st;
+    if (l->gstate || l->greq)
+        return;                               /* (a grab under way) */
     switch (l->state) {
     case PD_LOOP_EMPTY:
         l->len = l->pos = l->peak = 0;
@@ -170,7 +187,16 @@ void pd_looper_stop(void *st)
     }
 }
 
-void pd_looper_clear(void *st) { loop_reset(st); }
+void pd_looper_clear(void *st)
+{
+    looper_t *l = st;
+    uint32_t rf = l->rfill, rp = l->rpos;
+    adpcm_t re = l->renc;
+    loop_reset(st);
+    l->rfill = rf;                            /* (the ring rolls on: what it has is still there) */
+    l->rpos = rp;
+    l->renc = re;
+}
 int pd_looper_state(const void *st) { return ((const looper_t *)st)->state; }
 uint32_t pd_looper_length(const void *st)
 {
@@ -226,6 +252,99 @@ void pd_looper_evolve(void *st, int on, uint32_t slice)
 int pd_looper_wearing(const void *st) { return ((const looper_t *)st)->wear; }
 int pd_looper_evolving(const void *st) { return ((const looper_t *)st)->evolve; }
 int pd_looper_rewriting(const void *st) { return ((const looper_t *)st)->rw; }
+
+void pd_looper_roll(void *st, int on) { ((looper_t *)st)->roll = (uint8_t)(on != 0); }
+int pd_looper_grabbing(const void *st) { const looper_t *l = st; return l->greq || l->gstate; }
+
+uint32_t pd_looper_roll_room(const void *st)
+{
+    const looper_t *l = st;
+    uint32_t r = l->rend - l->rbeg - 2u * PD_LOOPER_BLOCK;     /* (the block being written, and one spare) */
+    return l->rfill < r ? l->rfill : r;
+}
+
+int pd_looper_grab(void *st, uint32_t n, uint32_t back)
+{
+    looper_t *l = st;
+    if (l->greq || l->gstate || n < 2u * PD_LOOPER_BLOCK || n + back > pd_looper_roll_room(l))
+        return -1;
+    l->gn = n;
+    l->gback = back;
+    l->grpos = l->rpos;
+    l->greq = 1;
+    return 0;
+}
+
+/* the ring, a sample: written where it is, block states kept, round from rend to rbeg */
+static void roll_write(looper_t *l, int32_t x)
+{
+    uint32_t p = l->rpos;
+    if ((p - l->rbeg) % PD_LOOPER_BLOCK == 0) {
+        l->bpred[p / PD_LOOPER_BLOCK] = (int16_t)l->renc.pred;
+        l->bidx[p / PD_LOOPER_BLOCK] = (uint8_t)l->renc.idx;
+    }
+    unsigned c = adpcm_code(&l->renc, pd_sat16(x));
+    put_code(l, p, c);
+    (void)adpcm_step(&l->renc, c);
+    l->rpos = p + 1u == l->rend ? l->rbeg : p + 1u;
+    if (l->rfill < l->rend - l->rbeg)
+        l->rfill++;
+}
+
+/* the copy starts: the decoder primed at the grab's first sample, in the ring */
+static void grab_start(looper_t *l)
+{
+    uint32_t rn = l->rend - l->rbeg, off = l->gn + l->gback;
+    uint32_t s = l->grpos - l->rbeg;
+    s = (s + rn - off % rn) % rn + l->rbeg;
+    uint32_t b = l->rbeg + (s - l->rbeg) / PD_LOOPER_BLOCK * PD_LOOPER_BLOCK;
+    l->gdec.pred = l->bpred[b / PD_LOOPER_BLOCK];
+    l->gdec.idx = l->bidx[b / PD_LOOPER_BLOCK];
+    for (uint32_t i = b; i < s; i++)
+        adpcm_step(&l->gdec, get_code(l, i));
+    l->gsrc = s;
+    l->gi = 0;
+    l->genc.pred = l->genc.idx = 0;
+    l->peak = 0;
+    l->len = 0;                               /* the front half is the copy's now: nobody reads it */
+    l->state = PD_LOOP_EMPTY;
+    l->gstate = 2;
+}
+
+/* some of the copy; done: the loop plays from where it would be now */
+static void grab_copy(looper_t *l, uint32_t k)
+{
+    while (k-- && l->gi < l->gn) {
+        uint32_t i = l->gi;
+        int32_t y = adpcm_step(&l->gdec, get_code(l, l->gsrc));
+        if (++l->gsrc == l->rend)
+            l->gsrc = l->rbeg;
+        if (i % PD_LOOPER_BLOCK == 0) {
+            l->bpred[i / PD_LOOPER_BLOCK] = (int16_t)l->genc.pred;
+            l->bidx[i / PD_LOOPER_BLOCK] = (uint8_t)l->genc.idx;
+        }
+        unsigned c = adpcm_code(&l->genc, pd_sat16(y));
+        put_code(l, i, c);
+        y = adpcm_step(&l->genc, c);
+        uint32_t v = (uint32_t)(y < 0 ? -y : y) >> 6;
+        if (v > l->peak)
+            l->peak = v;
+        if ((i + 1u) % PD_LOOPER_BLOCK == 0 || i + 1u == l->gn) {
+            l->peaks[i / PD_LOOPER_BLOCK] = (uint8_t)(l->peak > 255u ? 255u : l->peak);
+            l->peak = 0;
+        }
+        l->gi = i + 1u;
+    }
+    if (l->gi < l->gn)
+        return;
+    l->len = l->gn;
+    l->state = PD_LOOP_PLAY;
+    l->gstate = 0;
+    l->gain = 0;
+    l->target = PD_UNIT;
+    l->slice = 0;
+    pd_looper_seek(l, l->gback + l->gel);
+}
 
 static uint32_t rnd(looper_t *l) { return l->rng = l->rng * 1664525u + 1013904223u; }
 
@@ -299,8 +418,27 @@ static void loop_process(void *st, const pd_sample *in, pd_sample *out, unsigned
 {
     looper_t *l = st;
     const int32_t step = PD_UNIT / PD_LOOPER_FADE;
+    if (l->greq && !l->gstate) {              /* a grab: the old loop fades out first */
+        l->greq = 0;
+        l->gel = 0;
+        l->gstate = 1;
+        l->target = 0;
+    }
+    if (l->gstate == 1 && (l->gain == 0 || !l->len || l->state == PD_LOOP_RECORD))
+        grab_start(l);
+    if (l->gstate == 2) {
+        grab_copy(l, PD_LOOPER_GRAB_RATE);
+    }
+    /* the ring rolls while the front half is free; a long loop (into the back half) wipes it */
+    int rolling = l->roll && !l->gstate && l->state != PD_LOOP_RECORD && l->len <= l->rbeg;
+    if (l->len > l->rbeg || (l->state == PD_LOOP_RECORD && l->pos >= l->rbeg))
+        l->rfill = 0;
     for (unsigned i = 0; i < frames; i++) {
         int32_t x = in[i];
+        if (l->gstate)
+            l->gel++;
+        if (rolling)
+            roll_write(l, x);
         if (l->state == PD_LOOP_RECORD) {
             track_peak(l, encode(l, x), l->cap);
             if (++l->pos == l->cap)           /* full: the loop closes itself */

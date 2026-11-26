@@ -1038,6 +1038,41 @@ static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
  * and the transport: REC record / close / overdub, PLAY play (stopped) or out of overdub, STOP stop, CYCLE DROP
  * GRID / FREE, << >> held the hand turning the record back / forward, TRACK < > the technique, MARKER < > PUNCH's bank */
 #define NANO_CH 2u
+/* the 303 (strips 1..3) and GRAB (strips 6, 7): the last beat / 2 beats / bar / 2 bars of what plays, off the
+ * looper's rolling half, snapped to the 303's bar line, made the loop for the deck */
+#include "pd_bass.h"
+static pd_node b303;                                       /* dsp NULL: none */
+static uint8_t grab_len = 2;
+static int8_t nano_hand_last = -1;                         /* fader 6, the hand, as fader 5 */
+static const char *const GRAB_LEN_NAME[4] = { "1 BEAT", "2 BEATS", "1 BAR", "2 BARS" };
+static void b303_choice(unsigned id, int n, int dir)
+{
+    int32_t c = pd_clamp((pd_bass_get(b303.state, id) * n >> 15) + dir, 0, n - 1);
+    b303.dsp->set_param(b303.state, id, (int32_t)(((2 * c + 1) * 32768) / (2 * n)));
+}
+static void b303_cycle(unsigned id)                        /* 0, 25, 50, 75, 100 %, round */
+{
+    int32_t v = pd_bass_get(b303.state, id) + 8192;
+    b303.dsp->set_param(b303.state, id, v > PD_PARAM_MAX + 100 ? 0 : v > PD_PARAM_MAX ? PD_PARAM_MAX : v);
+}
+/* GRAB: 0, or -1 (nothing rolled yet); *took: the samples taken */
+static int grab_now(uint32_t *took)
+{
+    uint32_t since = 0, bar;
+    if (b303.dsp && pd_bass_running(b303.state))
+        bar = pd_bass_bar(b303.state, &since);
+    else
+        bar = (uint32_t)PD_FS * 2400u / (ui.bpm10 ? ui.bpm10 : 1200u);   /* four beats at the tempo */
+    uint32_t n = grab_len == 0 ? bar / 4u : grab_len == 1 ? bar / 2u : grab_len == 2 ? bar : bar * 2u;
+    for (; n >= bar / 4u && n > 0; n /= 2u) {               /* too long for what has rolled: halve it */
+        uint32_t back = since % n;
+        if (!pd_looper_grab(eng.looper.state, n, back)) {
+            *took = n;
+            return 0;
+        }
+    }
+    return -1;
+}
 static uint8_t nano_jog;                              /* 1: << held, 2: >> held */
 static uint8_t slot_last[NSLOT];                      /* the type an EFX slot had before S turned it off */
 static uint8_t amp_last = PD_AMP_CLEAN;
@@ -1066,7 +1101,42 @@ static void nano_readout(uint8_t d1, uint8_t d2)
     if (!knob && d1 >= 32 && !on)
         return;                                                           /* (a release says nothing) */
     if (d1 < 24 || (d1 >= 32 && d1 < 40) || (d1 >= 48 && d1 < 56) || (d1 >= 64 && d1 < 72)) {
-        if (c < NSLOT) {
+        if (c < 3 && b303.dsp) {
+            static const uint8_t FAD[3] = { PD_BASS_CUTOFF, PD_BASS_ENVMOD, 0xFF };
+            static const uint8_t KNB[3] = { PD_BASS_RESO, PD_BASS_DECAY, PD_BASS_DRIVE };
+            const void *b = b303.state;
+            if (grp == 0 && FAD[c] == 0xFF) {
+                put_s(put_u(v, pct(pd_bass_get_level(b))), "%");
+                toast3("303 LEVEL", v, "");
+            } else if (knob) {
+                unsigned id = grp == 0 ? FAD[c] : KNB[c];
+                pd_bass_value_text(id, pd_bass_get(b, id), v);
+                toast3("303", PD_BASS_PARAM_NAME[id], v);
+            } else {
+                switch (d1) {
+                case 32: toast3("303", pd_bass_running(b) ? "RUN" : "STOP", ""); break;
+                case 48: toast3("303", "NEW LINE", ""); break;
+                case 64: toast3("303", pd_bass_get(b, PD_BASS_WAVE) > 16384 ? "SQUARE" : "SAW", ""); break;
+                case 33: case 49: {
+                    unsigned id = d1 == 33 ? PD_BASS_SLIDES : PD_BASS_ACCENTS;
+                    put_s(put_u(v, pct(pd_bass_get(b, id))), "%");
+                    toast3("303", PD_BASS_PARAM_NAME[id], v);
+                    break;
+                }
+                case 65: {
+                    int o = pd_bass_get_octave(b);
+                    v[0] = o < 0 ? '-' : '+';
+                    v[1] = (char)('0' + (o < 0 ? -o : o));
+                    v[2] = 0;
+                    toast3("303 OCTAVE", v, "");
+                    break;
+                }
+                case 34: case 50: toast3("303 ROOT", PD_BASS_NOTE_NAME[pd_bass_get(b, PD_BASS_ROOT) * 12 >> 15], ""); break;
+                case 66: toast3("303", "MUTATE", ""); break;
+                default: break;
+                }
+            }
+        } else if (c < NSLOT) {
             unsigned kd = slot_kind[c];
             if (kd == SK_OFF)
                 toast3(SLOT_NAMES[c], "OFF", "");
@@ -1097,15 +1167,21 @@ static void nano_readout(uint8_t d1, uint8_t d2)
             else
                 toast3("TAPE", pd_looper_state(eng.looper.state) == PD_LOOP_EMPTY ? "CLEARED" : "STOP IT TO CLEAR", "");
         } else if (c == 5 || c == 6) {
-            static const char *const KN[2][2] = { { "DECK LEVEL", "DECK PITCH" }, { "REACH", "TORQUE" } };
-            static const char *const BT[2][3] = { { "SCRATCH", "BACKSPIN", "BRAKE" }, { "FREEZE", "CUT", "HAMSTER" } };
-            if (knob) {
+            static const char *const BT[2][3] = { { "GRAB", "SCRATCH", "BACKSPIN" }, { "FREEZE", "CUT", "BRAKE" } };
+            if (c == 5 && grp == 0)
+                toast3("HAND", deck_ready() ? "" : "GRAB FIRST", "");
+            else if (c == 5 && grp == 16) {
                 put_s(put_u(v, pct((int32_t)d2 * PD_PARAM_MAX / 127)), "%");
-                toast3(KN[c - 5][grp == 16], v, "");
-            } else if (c == 6 && grp == 64)
-                toast3("HAMSTER", OFF_ON[midi_ham & 1u], "");
+                toast3("REACH", v, "");
+            } else if (c == 6 && grp == 0) {
+                put_s(put_u(v, pct(ui.loop_level)), "%");
+                toast3("GRAB MIX", v, "");
+            } else if (c == 6 && grp == 16)
+                toast3("GRAB LENGTH", GRAB_LEN_NAME[grab_len & 3u], "");
+            else if (c == 5 && grp == 32)
+                toast3("GRAB", pd_looper_grabbing(eng.looper.state) ? GRAB_LEN_NAME[grab_len & 3u] : "NOTHING YET", "");
             else
-                toast3(BT[c - 5][(grp - 32) / 16], "", "");
+                toast3(BT[c - 5][(grp - 32) / 16], deck_ready() ? "" : "GRAB FIRST", "");
         } else {
             if (grp == 0) {
                 put_s(put_u(v, pct(ui.master)), "%");
@@ -1168,7 +1244,29 @@ static int nano_midi_do(uint8_t st, uint8_t d1, uint8_t d2)
                                         : nano_held[(d1 - 32u) >> 5] & ~(1u << (d1 & 31u));
     void *dk = eng.deck.state;
     if (d1 < 24 || (d1 >= 32 && d1 < 40) || (d1 >= 48 && d1 < 56) || (d1 >= 64 && d1 < 72)) {
-        if (c < NSLOT) {                                                  /* EFX1..3 */
+        if (c < 3 && b303.dsp) {                                          /* the 303 */
+            static const uint8_t FAD[3] = { PD_BASS_CUTOFF, PD_BASS_ENVMOD, 0xFF };
+            static const uint8_t KNB[3] = { PD_BASS_RESO, PD_BASS_DECAY, PD_BASS_DRIVE };
+            void *b = b303.state;
+            if (grp == 0 && FAD[c] == 0xFF)
+                pd_bass_level(b, v);
+            else if (grp == 0 || grp == 16)
+                b303.dsp->set_param(b, grp == 0 ? FAD[c] : KNB[c], v);
+            else if (on) {
+                switch (d1) {
+                case 32: pd_bass_run(b, !pd_bass_running(b)); break;
+                case 48: pd_bass_new(b); break;
+                case 64: b303.dsp->set_param(b, PD_BASS_WAVE, pd_bass_get(b, PD_BASS_WAVE) > 16384 ? 0 : PD_PARAM_MAX); break;
+                case 33: b303_cycle(PD_BASS_SLIDES); break;
+                case 49: b303_cycle(PD_BASS_ACCENTS); break;
+                case 65: pd_bass_octave(b, pd_bass_get_octave(b) >= 1 ? -3 : 1); break;
+                case 34: b303_choice(PD_BASS_ROOT, 12, -1); break;
+                case 50: b303_choice(PD_BASS_ROOT, 12, 1); break;
+                case 66: pd_bass_mutate(b); break;
+                default: break;
+                }
+            }
+        } else if (c < NSLOT) {                                           /* EFX1..3 */
             unit_t *u = &fx_u[c];
             if (grp == 0 || grp == 16) {
                 unsigned pi = grp == 16 ? 0u : 1u;
@@ -1214,24 +1312,32 @@ static int nano_midi_do(uint8_t st, uint8_t d1, uint8_t d2)
             }
             else if (on && grp == 64 && (ls == PD_LOOP_STOP || ls == PD_LOOP_EMPTY))
                 pd_looper_clear(eng.looper.state);
-        } else if (c == 5) {                                              /* DECK */
-            if (grp == 0 || grp == 16)
-                eng.deck.dsp->set_param(dk, grp == 16 ? PD_DECK_PITCH : PD_DECK_LEVEL, v);
-            else if (grp == 32)
+        } else if (c == 5) {                                              /* GRAB: the hand, REACH; GRAB SCRATCH BACKSPIN */
+            if (grp == 0) {
+                if (nano_hand_last >= 0 && deck_ready())
+                    pd_deck_scrub(dk, ((int32_t)d2 - nano_hand_last) * (int32_t)pd_looper_length(eng.looper.state) / 127);
+                nano_hand_last = (int8_t)d2;
+            } else if (grp == 16)
+                eng.deck.dsp->set_param(dk, PD_DECK_REACH, v);
+            else if (on && grp == 32) {
+                uint32_t n;
+                (void)grab_now(&n);
+            } else if (grp == 48)
                 pd_deck_scratch(dk, on && deck_ready());
-            else if (on && grp == 48 && deck_ready())
+            else if (on && grp == 64 && deck_ready())
                 pd_deck_backspin(dk);
+        } else if (c == 6) {                                              /* GRAB: MIX, LENGTH; FREEZE CUT BRAKE */
+            if (grp == 0) {
+                ui.loop_level = v;
+                eng.looper.dsp->set_param(eng.looper.state, PD_LOOP_LEVEL, v);
+            } else if (grp == 16)
+                grab_len = (uint8_t)(d2 * 4u / 128u);
+            else if (grp == 32)
+                pd_deck_freeze(dk, on && deck_ready());
+            else if (grp == 48)
+                pd_deck_cut(dk, on && deck_ready());
             else if (on && grp == 64 && deck_ready())
                 pd_deck_brake(dk);
-        } else if (c == 6) {                                              /* DECK */
-            if (grp == 0 || grp == 16)
-                eng.deck.dsp->set_param(dk, grp == 16 ? PD_DECK_TORQUE : PD_DECK_REACH, v);
-            else if (grp == 32)
-                pd_deck_freeze(dk, on);
-            else if (grp == 48)
-                pd_deck_cut(dk, on);
-            else if (on)
-                pd_deck_hamster(dk, midi_ham ^= 1u);
         } else {                                                          /* MASTER, PUNCH */
             if (grp == 0)
                 ui.master = eng.master = v;
@@ -1309,6 +1415,17 @@ static int nano_led(unsigned cc)
         default: return held;                                                          /* << >> */
         }
     }
+    if (c < 3 && b303.dsp) {
+        if (cc == 32)
+            return pd_bass_running(b303.state);
+        if (cc == 64)
+            return pd_bass_get(b303.state, PD_BASS_WAVE) > 16384;
+        if (cc == 65)
+            return pd_bass_get_octave(b303.state) != 0;
+        return held;
+    }
+    if (c == 5 && grp == 32)
+        return pd_looper_grabbing(eng.looper.state) || deck_ready();                  /* GRAB: lit, a grab is held */
     if (c < NSLOT)
         return grp == 32 ? slot_kind[c] != SK_OFF : held;
     if (c == 3)
@@ -1320,8 +1437,6 @@ static int nano_led(unsigned cc)
             return pd_looper_evolving(eng.looper.state);
         return held;
     }
-    if (c == 6 && grp == 64)
-        return midi_ham;                                                               /* HAMSTER */
     if (c == 7 && eng.punch.dsp) {
         if (grp == 32)
             return ui.page == P_PUNCH;
@@ -1887,8 +2002,10 @@ static void fill_hold(uint32_t now)
 void app_frame(uint32_t now)
 {
     frame_now = now;
+    if (b303.dsp)
+        pd_bass_tempo(b303.state, ui.bpm10);             /* the 303 at the tempo (MENU > TEMPO, or the loop's) */
     fill_hold(now);
-    mdl.source = eng.source == PD_SRC_INPUT ? UI_SRC_INPUT : UI_SRC_INSTRUMENT;
+    mdl.source = eng.source == PD_SRC_INPUT || eng.thru ? UI_SRC_INPUT : UI_SRC_INSTRUMENT;   /* (the 303: the input heard through it) */
     fill_loop();
     fill_tempo();
     fill_tuner(now);
@@ -1971,6 +2088,21 @@ void app_init(uint32_t palette)
 #endif
     if (pd_node_make(&eng.punch, &arena, &PD_PUNCH, PD_FS))
         eng.punch.dsp = NULL;                            /* no room: no PUNCH (MENU says so) */
+    if (pd_node_make(&b303, &arena, &PD_BASS, PD_FS))   /* the 303: the source, the input heard beside it */
+        b303.dsp = NULL;
+    else {
+        eng.instrument = b303;                           /* (synth_u keeps the synthesizer's node, unheard) */
+        eng.thru = 1;
+        pd_engine_select(&eng, PD_SRC_INSTRUMENT);
+        b303.dsp->set_param(b303.state, PD_BASS_CHOPS, 0);   /* a plain 303: no chops, no tube */
+        b303.dsp->set_param(b303.state, PD_BASS_CHOP_LEVEL, 0);
+        b303.dsp->set_param(b303.state, PD_BASS_DRIVE, 0);
+        b303.dsp->set_param(b303.state, PD_BASS_INPUT, PD_PARAM_MAX);
+        pd_bass_level(b303.state, 22938);                /* 70 % */
+    }
+    pd_looper_roll(eng.looper.state, 1);                 /* GRAB: the rolling half */
+    grab_len = 2;
+    nano_hand_last = -1;
     k.punch_fx = -1;
     midi_punch_last = -1;
     for (unsigned i = 0; i < PD_PUNCH_BANK; i++)

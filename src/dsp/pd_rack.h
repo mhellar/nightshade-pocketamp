@@ -51,6 +51,7 @@ typedef struct {
     pd_node deck;              /* the turntable on the looper's tape (pd_deck); dsp NULL = none */
     pd_node punch;             /* the punch-in effects (pd_punch), stereo; dsp NULL = none (the app makes it if it fits) */
     uint8_t source, prev;
+    uint8_t thru;              /* the instrument is given the input (through the buffer) to mix in: TUBE BASS's INPUT */
     int32_t master;            /* Q15, PD_UNIT = 1x */
     pd_load load;
 } pd_engine;
