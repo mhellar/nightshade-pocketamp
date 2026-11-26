@@ -89,7 +89,11 @@ def main():
     ports = {}
     try:
         while True:                       # devices come and go: open each new one, drop the ones unplugged
-            ins, outs = mido.get_input_names(), mido.get_output_names()
+            try:
+                ins, outs = mido.get_input_names(), mido.get_output_names()
+            except Exception:             # a device unplugged while the ports were being listed: look again
+                time.sleep(0.5)
+                continue
             a_out = next((n for n in outs if is_amp(n)), None)
             if a_out != amp["name"]:
                 for k in ("out", "in"):
