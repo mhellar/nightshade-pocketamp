@@ -1009,7 +1009,8 @@ static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
 /* a KORG nanoKONTROL2 (factory CCs; midi_bridge.py moves it to channel 3): eight strips of fader / knob / S M R,
  *   1..3 EFX1..3  knob value 1, fader value 2, S on / off, M next type, R previous type
  *   4    AMP      knob GAIN, fader LEVEL, S on / off (MODEL OFF), M next model, R previous
- *   5    TAPE     knob the input's GAIN, fader the tape's level, S record / close / overdub, M stop, R clear (stopped)
+ *   5    TAPE     fader the hand on the record (its travel: the whole loop), knob the tape's level, S WEAR on / off,
+ *                 M EVOLVE on / off (the tape rewritten as it plays: pd_looper_wear / _evolve), R clear (stopped)
  *   6    DECK     knob PITCH, fader LEVEL, S the technique held, M BACKSPIN, R BRAKE
  *   7    DECK     knob TORQUE, fader REACH, S FREEZE held, M CUT held, R HAMSTER on / off
  *   8    MASTER   knob PUNCH's amount (the pad played last), fader the volume, S PUNCH page / HOME, M latch the
@@ -1020,6 +1021,7 @@ static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
 static uint8_t nano_jog;                              /* 1: << held, 2: >> held */
 static uint8_t slot_last[NSLOT];                      /* the type an EFX slot had before S turned it off */
 static uint8_t amp_last = PD_AMP_CLEAN;
+static int8_t nano_scrub_last = -1;                  /* fader 5 where it was */
 static uint32_t nano_held[2];                         /* a bit per button CC 32 .. 95, held now */
 
 static void nano_slot_type(unsigned i, int dir)       /* the next / previous effect that fits in the arena */
@@ -1075,15 +1077,19 @@ static int nano_midi(uint8_t st, uint8_t d1, uint8_t d2)
             }
         } else if (c == 4) {                                              /* TAPE */
             int ls = pd_looper_state(eng.looper.state);
-            if (grp == 16)
-                unit_set(&input_u, PD_IN_GAIN, v / 2);                     /* 0 .. 4x */
-            else if (grp == 0) {
+            if (grp == 16) {
                 ui.loop_level = v;
                 eng.looper.dsp->set_param(eng.looper.state, PD_LOOP_LEVEL, v);
+            } else if (grp == 0) {                                        /* the hand: the fader's travel is the loop */
+                if (nano_scrub_last >= 0 && deck_ready())
+                    pd_deck_scrub(dk, ((int32_t)d2 - nano_scrub_last) * (int32_t)pd_looper_length(eng.looper.state) / 127);
+                nano_scrub_last = (int8_t)d2;
             } else if (on && grp == 32)
-                pd_looper_press(eng.looper.state);
-            else if (on && grp == 48 && ls != PD_LOOP_EMPTY && ls != PD_LOOP_STOP)
-                pd_looper_stop(eng.looper.state);
+                pd_looper_wear(eng.looper.state, !pd_looper_wearing(eng.looper.state));
+            else if (on && grp == 48) {
+                uint32_t beat = pd_deck_beat(dk);
+                pd_looper_evolve(eng.looper.state, !pd_looper_evolving(eng.looper.state), beat / 2u);   /* 8ths */
+            }
             else if (on && grp == 64 && (ls == PD_LOOP_STOP || ls == PD_LOOP_EMPTY))
                 pd_looper_clear(eng.looper.state);
         } else if (c == 5) {                                              /* DECK */
@@ -1187,9 +1193,9 @@ static int nano_led(unsigned cc)
         return grp == 32 ? amp_model() != PD_AMP_OFF : held;
     if (c == 4) {
         if (grp == 32)
-            return ls == PD_LOOP_RECORD || ls == PD_LOOP_OVERDUB;
+            return pd_looper_wearing(eng.looper.state);
         if (grp == 48)
-            return ls == PD_LOOP_STOP;
+            return pd_looper_evolving(eng.looper.state);
         return held;
     }
     if (c == 6 && grp == 64)

@@ -22,6 +22,16 @@ typedef struct {
     int32_t gain, target;      /* playback gain, ramped by PD_UNIT / PD_LOOPER_FADE a sample */
     uint8_t state;
     uint8_t held;              /* the deck has the record: playback fades out, the loop runs on underneath */
+    /* the tape rewritten as it plays: the switches (the app writes them), and what the audio keeps */
+    volatile uint8_t wear, evolve;
+    volatile uint32_t slice_req;
+    uint8_t rw;                /* rewriting this block (taken at a block's start, so the encoder is in step) */
+    int32_t lp;                /* WEAR: the top lost, a one-pole lowpass */
+    int32_t fg, flake;         /* the flake: its gain (Q15), samples left */
+    uint32_t rng;
+    adpcm_t src;               /* EVOLVE: a second decoder, reading the slice moved in */
+    uint32_t slice, spos, sleft;
+    uint8_t smove;             /* this slice is moved in */
 } looper_t;
 
 static uint32_t blocks(uint32_t sr) { return (sr * PD_LOOPER_SECONDS + PD_LOOPER_BLOCK - 1u) / PD_LOOPER_BLOCK; }
@@ -59,7 +69,8 @@ static int32_t decode(looper_t *l)
     if (l->pos % PD_LOOPER_BLOCK == 0) {
         l->dec.pred = l->bpred[l->pos / PD_LOOPER_BLOCK];
         l->dec.idx = l->bidx[l->pos / PD_LOOPER_BLOCK];
-        if (l->state == PD_LOOP_OVERDUB)
+        l->rw = (uint8_t)(l->state == PD_LOOP_PLAY && (l->wear || l->evolve));
+        if (l->state == PD_LOOP_OVERDUB || l->rw)
             l->enc = l->dec;
     }
     return adpcm_step(&l->dec, get_code(l, l->pos));
@@ -90,6 +101,12 @@ static void loop_reset(void *st)
     l->gain = l->target = 0;
     l->held = 0;
     l->state = PD_LOOP_EMPTY;
+    l->wear = l->evolve = l->rw = l->smove = 0;
+    l->lp = l->flake = 0;
+    l->fg = 32767;
+    l->slice = l->sleft = 0;
+    if (!l->rng)
+        l->rng = 0x5EEDu;
 }
 
 static void loop_init(void *st, void *mem, uint32_t sr)
@@ -199,6 +216,74 @@ const uint8_t *pd_looper_peek(const void *st, uint32_t *len, uint32_t *pos, uint
     return l->peaks;
 }
 
+void pd_looper_wear(void *st, int on) { ((looper_t *)st)->wear = (uint8_t)(on != 0); }
+void pd_looper_evolve(void *st, int on, uint32_t slice)
+{
+    looper_t *l = st;
+    l->slice_req = slice;
+    l->evolve = (uint8_t)(on != 0);
+}
+int pd_looper_wearing(const void *st) { return ((const looper_t *)st)->wear; }
+int pd_looper_evolving(const void *st) { return ((const looper_t *)st)->evolve; }
+int pd_looper_rewriting(const void *st) { return ((const looper_t *)st)->rw; }
+
+static uint32_t rnd(looper_t *l) { return l->rng = l->rng * 1664525u + 1013904223u; }
+
+/* EVOLVE, at a slice's start: now and then (1 in 8) the slice one or two either side moves in, its decoder primed
+ * from its block's start (the tape there is whole: the moved slice is never the block being written) */
+static void evolve_slice(looper_t *l)
+{
+    uint32_t r = rnd(l) >> 8, n = l->len / l->slice;
+    l->smove = 0;
+    l->sleft = l->slice - l->pos % l->slice;           /* (switched on mid-slice: the rest of it) */
+    if (n < 4u || (r & 7u))
+        return;
+    if (l->sleft != l->slice)
+        return;
+    uint32_t k = l->pos / l->slice, by = 1u + ((r >> 3) & 1u);
+    k = (r >> 4) & 1u ? (k + by) % n : (k + n - by) % n;
+    l->spos = k * l->slice;
+    uint32_t b = l->spos / PD_LOOPER_BLOCK;
+    l->src.pred = l->bpred[b];
+    l->src.idx = l->bidx[b];
+    for (uint32_t i = b * PD_LOOPER_BLOCK; i < l->spos; i++)
+        adpcm_step(&l->src, get_code(l, i));
+    l->smove = 1;
+}
+
+/* the sample to write back where the head is: y as it played, worn and / or evolved */
+static int32_t rewrite(looper_t *l, int32_t y)
+{
+    if (l->evolve && l->slice) {
+        if (l->pos % l->slice == 0 || !l->sleft)
+            evolve_slice(l);
+        if (l->smove) {                                   /* the moved slice, faded in and out over 64 samples */
+            if (l->spos % PD_LOOPER_BLOCK == 0) {
+                l->src.pred = l->bpred[l->spos / PD_LOOPER_BLOCK];
+                l->src.idx = l->bidx[l->spos / PD_LOOPER_BLOCK];
+            }
+            int32_t s = adpcm_step(&l->src, get_code(l, l->spos));
+            uint32_t in = l->slice - l->sleft, w = in < 64u ? in : l->sleft <= 64u ? l->sleft - 1u : 64u;
+            y += ((s - y) * (int32_t)w) >> 6;
+            if (++l->spos >= l->len)
+                l->spos = 0;
+        }
+        l->sleft--;
+    }
+    if (l->wear) {
+        l->lp += ((y - l->lp) * 24576) >> 15;             /* the top: about 10 kHz a pass, compounding */
+        y = (l->lp * 32112) >> 15;                         /* 2 % a pass (-0.18 dB) */
+        if (l->pos % PD_LOOPER_BLOCK == 0 && !l->flake && (rnd(l) >> 24) < 3u)
+            l->flake = PD_LOOPER_BLOCK * (1u + ((rnd(l) >> 24) & 3u));   /* a flake: 6 .. 23 ms */
+        int32_t tg = l->flake ? 9830 : 32767;              /* down to 30 % */
+        l->fg += (tg - l->fg) >> 6;
+        if (l->flake)
+            l->flake--;
+        y = (y * l->fg) >> 15;
+    }
+    return y;
+}
+
 /* the loop's ends fade in and out over PD_LOOPER_FADE samples, so its seam does not click */
 static int32_t seam(const looper_t *l, int32_t y)
 {
@@ -233,7 +318,12 @@ static void loop_process(void *st, const pd_sample *in, pd_sample *out, unsigned
             continue;
         }
         int32_t y = decode(l);
-        track_peak(l, l->state == PD_LOOP_OVERDUB ? encode(l, y + x) : y, l->len);
+        if (l->rw) {
+            if (l->pos == 0 || !l->slice)
+                l->slice = l->slice_req >= PD_LOOPER_BLOCK && l->slice_req <= l->len / 4u ? l->slice_req : l->len / 16u;
+            track_peak(l, encode(l, rewrite(l, y)), l->len);
+        } else
+            track_peak(l, l->state == PD_LOOP_OVERDUB ? encode(l, y + x) : y, l->len);
         out[i] = x + pd_mulq15(pd_mulq15(seam(l, y), l->gain >> 1) * 2, l->level);
         if (++l->pos >= l->len)
             l->pos = 0;

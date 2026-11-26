@@ -169,10 +169,10 @@ typedef struct {
     uint32_t reach, torque, drop;
     uint8_t cut, hamster, gate;
     /* the mailbox: the main loop writes these, the audio block takes them at its start (each one word) */
-    volatile int32_t jog_total;
+    volatile int32_t jog_total, scrub_total;
     volatile uint32_t spin_n, brake_n;
     volatile uint8_t scr_req, frz_req, cut_req;
-    int32_t jog_seen;
+    int32_t jog_seen, scrub_seen;
     uint32_t spin_seen, brake_seen, pend_n;
     uint8_t scr_on, frz_on, cut_on;
 } deck_t;
@@ -343,6 +343,26 @@ static void do_jog(deck_t *d, int32_t clicks)
     d->since = 0;
 }
 
+/* a hand on the record moved by so many samples (a fader whose travel is the loop): no flick boost, the hand may
+ * lead by up to the whole record */
+static void do_scrub(deck_t *d, int32_t samples)
+{
+    if (!samples || !d->len)
+        return;
+    if (d->mode != PD_DK_HAND) {
+        d->hand = 0;
+        d->mode = PD_DK_HAND;
+        d->pending = 0;
+    }
+    const uint32_t dt = d->since;
+    const int64_t lim = (int64_t)d->len << DK_Q;
+    int64_t h = (int64_t)d->hand + ((int64_t)samples << DK_Q);
+    d->hand = (int32_t)(h < -lim ? -lim : h > lim ? lim : h);
+    d->flick = pd_clamp(samples, -(int32_t)PD_FS, (int32_t)PD_FS) * DK_ONE / (int32_t)(dt < 32u ? 32u : dt);
+    d->flick_dt = dt;
+    d->since = 0;
+}
+
 static void do_scratch(deck_t *d, int on)
 {
     if (on) {
@@ -410,6 +430,7 @@ static void do_cut(deck_t *d, int on)
 }
 
 void pd_deck_jog(void *st, int32_t clicks) { ((deck_t *)st)->jog_total += clicks; }
+void pd_deck_scrub(void *st, int32_t samples) { ((deck_t *)st)->scrub_total += samples; }
 void pd_deck_scratch(void *st, int on) { ((deck_t *)st)->scr_req = (uint8_t)(on != 0); }
 void pd_deck_backspin(void *st) { ((deck_t *)st)->spin_n++; }
 void pd_deck_brake(void *st) { ((deck_t *)st)->brake_n++; }
@@ -444,6 +465,13 @@ static void take_mail(deck_t *d)
         do_jog(d, j - d->jog_seen);
         d->jog_seen = j;
     }
+    {
+        const int32_t sc = d->scrub_total;
+        if (sc != d->scrub_seen) {
+            do_scrub(d, sc - d->scrub_seen);
+            d->scrub_seen = sc;
+        }
+    }
 }
 
 void pd_deck_hamster(void *st, int on) { ((deck_t *)st)->hamster = (uint8_t)(on != 0); }
@@ -477,6 +505,7 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
     }
     if (!d->len || !d->looper) {
         d->jog_seen = d->jog_total;             /* moves without a record are dropped, not kept for one */
+        d->scrub_seen = d->scrub_total;
         d->spin_seen = d->spin_n;
         d->brake_seen = d->brake_n;
         d->scr_on = d->scr_req;
@@ -488,7 +517,7 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
             out[i] = in[i];
         return;
     }
-    if (d->looper && pd_looper_state(d->looper) == PD_LOOP_OVERDUB)
+    if (d->looper && (pd_looper_state(d->looper) == PD_LOOP_OVERDUB || pd_looper_rewriting(d->looper)))
         flush(d);                               /* the tape is being written under the needle */
     take_mail(d);
 

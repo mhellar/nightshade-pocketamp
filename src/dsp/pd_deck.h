@@ -42,6 +42,7 @@ void pd_deck_set_beat(void *deck, uint32_t samples);     /* a beat's length; 0: 
 uint32_t pd_deck_beat(const void *deck);                 /* the beat in use, samples (0: no record) */
 
 void pd_deck_jog(void *deck, int32_t clicks);            /* the encoder's detents: the hand turns the record */
+void pd_deck_scrub(void *deck, int32_t samples);         /* the hand moves the record so many samples (a fader) */
 void pd_deck_scratch(void *deck, int on);                /* hold: the technique, locked to the beat */
 void pd_deck_technique(void *deck, unsigned t);          /* PD_TECH_*: held now, the next loop of it is the new one */
 unsigned pd_deck_get_technique(const void *deck);

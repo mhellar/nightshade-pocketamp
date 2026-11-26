@@ -393,6 +393,84 @@ done:
     save("deck_routine.wav", out, w);
 }
 
+static double pass_rms(rig *r, int16_t *o)
+{
+    static int16_t tmp[LOOP];
+    int16_t *b = o ? o : tmp;
+    double e = 0;
+    run(r, LOOP, b);
+    for (unsigned i = 0; i < LOOP; i++)
+        e += (double)b[i] * b[i];
+    return sqrt(e / LOOP);
+}
+
+static void test_tape(void)
+{
+    /* WEAR: each pass a little quieter and duller, never silent at once, never louder; off: it holds */
+    static int16_t ref[LOOP], cur[LOOP], render[12 * LOOP];
+    rig r;
+    rig_init(&r, loop_pcm);
+    record(&r);
+    double r0 = pass_rms(&r, ref), rn = r0, prev = r0;
+    pd_looper_wear(r.looper.state, 1);
+    int louder = 0;
+    for (int n = 0; n < 20; n++) {
+        rn = pass_rms(&r, NULL);
+        louder += rn > prev * 1.01;
+        prev = rn;
+    }
+    CHECK(rn < 0.8 * r0 && rn > 0.1 * r0, "WEAR 20 passes: rms %.0f of %.0f", rn, r0);
+    CHECK(!louder, "WEAR: %d passes came out louder", louder);
+    pd_looper_wear(r.looper.state, 0);
+    double a1, a3;
+    pass_rms(&r, NULL);                                 /* (the pass it was switched off in) */
+    a1 = pass_rms(&r, NULL);
+    pass_rms(&r, NULL);
+    a3 = pass_rms(&r, NULL);
+    CHECK(fabs(a3 - a1) < 0.01 * a1, "WEAR off: the tape still changes (%.0f -> %.0f)", a1, a3);
+    printf("tape WEAR: rms %.0f -> %.0f over 20 passes, holds when off (%.0f, %.0f)\n", r0, rn, a1, a3);
+
+    /* EVOLVE: slices move about, the level stays, the loop keeps going */
+    rig_init(&r, loop_pcm);
+    record(&r);
+    r0 = pass_rms(&r, ref);
+    pd_looper_evolve(r.looper.state, 1, BEAT / 2u);
+    for (int n = 0; n < 10; n++)
+        rn = pass_rms(&r, cur);
+    unsigned diff = 0;
+    for (unsigned i = 0; i < LOOP; i++)
+        diff += abs(cur[i] - ref[i]) > 600;
+    CHECK(diff > LOOP / 50, "EVOLVE 10 passes: only %u samples changed", diff);
+    CHECK(rn > 0.6 * r0 && rn < 1.4 * r0, "EVOLVE: rms %.0f of %.0f", rn, r0);
+    printf("tape EVOLVE: %u of %u samples moved after 10 passes, rms %.0f of %.0f\n", diff, LOOP, rn, r0);
+
+    /* both, for the ear */
+    rig_init(&r, loop_pcm);
+    record(&r);
+    pd_looper_wear(r.looper.state, 1);
+    pd_looper_evolve(r.looper.state, 1, BEAT / 2u);
+    for (int n = 0; n < 12; n++)
+        pass_rms(&r, render + n * LOOP);
+    save("tape_wear_evolve.wav", render, 12 * LOOP);
+
+    /* the fader's hand: moved a quarter of the loop, the needle goes there; let go, the motor takes it again */
+    rig_init(&r, loop_pcm);
+    record(&r);
+    run(&r, BEAT, NULL);
+    pd_deck_info di;
+    pd_deck_get_info(r.deck.state, &di);
+    uint32_t p0 = loop_pos(&r);
+    pd_deck_scrub(r.deck.state, (int32_t)(LOOP / 4));
+    run(&r, PD_FS / 20, NULL);
+    pd_deck_get_info(r.deck.state, &di);
+    uint32_t moved = (di.pos + LOOP - p0) % LOOP;
+    CHECK(di.mode == PD_DK_HAND, "scrub: the deck is not in hand (%d)", di.mode);
+    CHECK(moved > LOOP / 8 && moved < LOOP / 2, "scrub a quarter: the needle moved %u of %u", moved, LOOP);
+    run(&r, PD_FS / 2, NULL);
+    CHECK(deck_mode(&r) != PD_DK_HAND, "scrub: never let go");
+    printf("deck scrub: a quarter loop moved the needle %u of %u in 50 ms, let go after\n", moved, LOOP);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1)
@@ -403,6 +481,7 @@ int main(int argc, char **argv)
     test_grid();
     test_free();
     test_routine();
+    test_tape();
     printf("%d of %d checks failed\n", fails, checks);
     return fails != 0;
 }

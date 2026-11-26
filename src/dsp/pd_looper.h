@@ -42,4 +42,13 @@ void pd_looper_hold(void *state, int on);
 /* the playhead to pos (mod the length), the decoder primed there: the deck lets go of the record where it is */
 void pd_looper_seek(void *state, uint32_t pos);
 
+/* the tape rewritten as it plays (each pass onto the last, so it builds up), from the next block on:
+ * WEAR: a little level and top lost a pass, the re-recording's hiss, now and then a flake (a dropout);
+ * EVOLVE: now and then a slice (slice samples: a beat's eighth, say) taken from one or two slices either side */
+void pd_looper_wear(void *state, int on);
+void pd_looper_evolve(void *state, int on, uint32_t slice);
+int pd_looper_wearing(const void *state);
+int pd_looper_evolving(const void *state);
+int pd_looper_rewriting(const void *state);     /* playing, and wear or evolve writing the tape now */
+
 #endif
