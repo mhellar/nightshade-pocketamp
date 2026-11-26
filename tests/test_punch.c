@@ -192,6 +192,31 @@ int main(int argc, char **argv)
     CHECK(pd_punch_is_on(punch.state, PD_P_SCRATCH), "the MIDI hold was lost");
     pd_punch_hold(punch.state, PD_P_SCRATCH, PD_PH_MIDI, 0);
     CHECK(settle(10u * PD_FS) >= 0, "SCRATCH never let go");
+    /* played harder (a fader, a pad's pressure): LOWPASS goes from open to shut (the kick rings through it: its
+     * peak rises); every effect driven hot stays in range; let go, it settles */
+    {
+        int32_t soft, hard;
+        pd_punch_hold(punch.state, PD_P_LOWPASS, PD_PH_FADER, 1);
+        pd_punch_drive(punch.state, PD_P_LOWPASS, 0);
+        run(PD_FS / 2, &ex);
+        soft = run(PD_FS, &ex);
+        pd_punch_drive(punch.state, PD_P_LOWPASS, PD_PARAM_MAX);
+        run(PD_FS / 2, &ex);
+        hard = run(PD_FS, &ex);
+        CHECK(hard > soft * 5 / 4 || hard < soft * 4 / 5, "LOWPASS driven: peak %d gentle, %d hot (no change)", (int)soft, (int)hard);
+        pd_punch_hold(punch.state, PD_P_LOWPASS, PD_PH_FADER, 0);
+        CHECK(settle(10u * PD_FS) >= 0, "LOWPASS driven never let go");
+        for (unsigned f = 0; f < PD_PUNCH_FX; f++) {
+            if (PD_PUNCH_RANGE[f][0] < 0)
+                continue;
+            pd_punch_hold(punch.state, f, PD_PH_FADER, 1);
+            pd_punch_drive(punch.state, f, PD_PARAM_MAX);
+            pk = run(PD_FS, &ex);
+            CHECK(pk <= 32767 && (pk > 500 || f == PD_P_SCRATCH || f == PD_P_LOWPASS), "%s driven hot: peak %d", PD_PUNCH_NAME[f], (int)pk);
+            pd_punch_hold(punch.state, f, PD_PH_FADER, 0);
+            CHECK(settle(90u * PD_FS) >= 0, "%s driven: never let go", PD_PUNCH_NAME[f]);
+        }
+    }
 
     /* renders */
     if (dir) {

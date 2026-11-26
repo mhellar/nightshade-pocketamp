@@ -27,6 +27,20 @@ const int16_t PD_PUNCH_DEF[PD_PUNCH_FX] = {
     D(0.35), D(0.4), D(0.5), D(0.5), D(0.3), D(0.6), D(0.5), D(0.5), D(0.4), D(0.4), D(0.0), D(0.5),
     D(0.5), D(0.5), D(0.6), D(0.5), D(0.6), D(0.35), D(0.5), D(0.4), D(0.79), D(0.6), D(0.6), D(0.6),
 };
+const int16_t PD_PUNCH_RANGE[PD_PUNCH_FX][2] = {
+    /* STUTTER        REVERSE        TAPE STOP      GATE           ROLL           SCRATCH */
+    { D(0.75), D(0.04) }, { D(0.4), D(0.95) }, { D(0.75), D(0.12) }, { D(0.3), D(0.9) }, { D(0.8), D(0.08) }, { D(0.3), D(1.0) },
+    /* VARISPEED      SHUFFLE        FREEZE         SPINBACK       SLOW-MO        BUILD */
+    { D(0.6), D(0.0) }, { D(0.8), D(0.1) }, { D(0.8), D(0.08) }, { D(0.2), D(1.0) }, { D(0.2), D(1.0) }, { D(0.75), D(0.1) },
+    /* LOWPASS        HIGHPASS       TELEPHONE      WAH            VOWEL          BITCRUSH */
+    { D(0.8), D(0.05) }, { D(0.05), D(0.85) }, { D(0.2), D(0.85) }, { D(0.0), D(1.0) }, { D(0.0), D(1.0) }, { D(0.15), D(1.0) },
+    /* DECIMATE       DRIVE          RING MOD       RESONATOR      KILL           LO-FI */
+    { D(0.1), D(1.0) }, { D(0.1), D(1.0) }, { D(0.15), D(0.9) }, { D(0.15), D(0.85) }, { -1, -1 }, { D(0.1), D(1.0) },
+    /* ECHO           PING PONG      REVERB         SHIMMER        FLANGER        PHASER */
+    { -1, -1 }, { D(0.3), D(0.92) }, { D(0.3), D(1.0) }, { D(0.2), D(1.0) }, { D(0.2), D(1.0) }, { D(0.15), D(0.9) },
+    /* CHORUS         AUTOPAN        PITCH          SUB            DUB THROW      WIDE */
+    { D(0.15), D(1.0) }, { D(0.15), D(0.9) }, { -1, -1 }, { D(0.15), D(1.0) }, { D(0.4), D(0.92) }, { D(0.15), D(1.0) },
+};
 #undef D
 
 /* the pitch shifter's ratios, -12 .. +12 semitones, Q16 */
@@ -112,6 +126,7 @@ typedef struct {
     /* controls (the app writes these, the audio reads them at a block's start) */
     volatile uint8_t held[PD_PUNCH_FX], latched[PD_PUNCH_FX];
     volatile int16_t amount[PD_PUNCH_FX];
+    volatile int16_t drive[PD_PUNCH_FX];  /* how hard it is played, -1: not driven */
 
     int32_t ps[PD_PUNCH_FX];           /* amounts, smoothed */
     uint8_t on[PD_PUNCH_FX], was[PD_PUNCH_FX];
@@ -223,6 +238,7 @@ static void punch_reset(void *state)
     punch_t *p = state;
     for (unsigned i = 0; i < PD_PUNCH_FX; i++) {
         p->held[i] = p->latched[i] = 0;
+        p->drive[i] = -1;
         p->on[i] = p->was[i] = 0;
         p->ps[i] = p->amount[i];
     }
@@ -240,24 +256,35 @@ void pd_punch_hold(void *st, unsigned fx, unsigned who, int on)
     if (fx >= PD_PUNCH_FX)
         return;
     p->held[fx] = (uint8_t)(on ? p->held[fx] | who : p->held[fx] & ~who);
+    if (!p->held[fx] && !p->latched[fx])
+        p->drive[fx] = -1;
 }
 void pd_punch_latch(void *st, unsigned fx, int on)
 {
     punch_t *p = st;
-    if (fx < PD_PUNCH_FX)
+    if (fx < PD_PUNCH_FX) {
         p->latched[fx] = (uint8_t)(on != 0);
+        if (!p->held[fx] && !p->latched[fx])
+            p->drive[fx] = -1;
+    }
 }
 void pd_punch_unlatch_all(void *st)
 {
     punch_t *p = st;
     for (unsigned i = 0; i < PD_PUNCH_FX; i++)
-        p->latched[i] = p->held[i] = 0;
+        p->latched[i] = p->held[i] = 0, p->drive[i] = -1;
 }
 void pd_punch_amount(void *st, unsigned fx, int32_t v)
 {
     punch_t *p = st;
     if (fx < PD_PUNCH_FX)
         p->amount[fx] = (int16_t)pd_clamp(v, 0, PD_PARAM_MAX);
+}
+void pd_punch_drive(void *st, unsigned fx, int32_t v)
+{
+    punch_t *p = st;
+    if (fx < PD_PUNCH_FX)
+        p->drive[fx] = (int16_t)(v < 0 ? -1 : pd_clamp(v, 0, PD_PARAM_MAX));
 }
 int32_t pd_punch_get_amount(const void *st, unsigned fx) { return fx < PD_PUNCH_FX ? ((const punch_t *)st)->amount[fx] : 0; }
 int pd_punch_is_on(const void *st, unsigned fx)
@@ -866,7 +893,12 @@ void pd_punch_render(void *st, const pd_sample *in, pd_sample *L, pd_sample *R, 
             }
         }
         p->was[f] = p->on[f] = o;
-        p->ps[f] += (p->amount[f] - p->ps[f]) >> 3;
+        {
+            int32_t d = p->drive[f], t = p->amount[f];
+            if (o && d >= 0 && PD_PUNCH_RANGE[f][0] >= 0)
+                t = PD_PUNCH_RANGE[f][0] + (((PD_PUNCH_RANGE[f][1] - PD_PUNCH_RANGE[f][0]) * d) >> 15);
+            p->ps[f] += (t - p->ps[f]) >> 3;
+        }
         any |= o;
         if (o && f < PD_PUNCH_BANK && f != PD_P_GATE && p->order[f] > best) {
             best = p->order[f];

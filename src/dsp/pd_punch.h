@@ -42,7 +42,7 @@ extern const char *const PD_PUNCH_BANK_NAME[PD_PUNCH_BANKS];
 extern const int16_t PD_PUNCH_DEF[PD_PUNCH_FX];           /* each amount's default */
 
 /* who holds an effect: each source has its own bit, so the unit's push and a MIDI pad do not let go of each other */
-enum { PD_PH_UNIT = 1, PD_PH_MIDI = 2 };
+enum { PD_PH_UNIT = 1, PD_PH_MIDI = 2, PD_PH_FADER = 4 };
 
 extern const PendelDSP PD_PUNCH;   /* process(): mono in, the stereo output's mid (pd_punch_render gives both sides) */
 
@@ -55,6 +55,12 @@ void pd_punch_latch(void *p, unsigned fx, int on);
 void pd_punch_unlatch_all(void *p);                       /* and lets go of everything held */
 void pd_punch_amount(void *p, unsigned fx, int32_t v);    /* 0..PD_PARAM_MAX */
 int32_t pd_punch_get_amount(const void *p, unsigned fx);
+/* how hard it is played (a pad's pressure, a fader), 0..PD_PARAM_MAX, -1: not driven (the amount as set). Driven, the
+ * amount follows its effect's range from gentle to hot (PD_PUNCH_RANGE: STUTTER long -> short, LOWPASS open -> shut,
+ * REVERB small -> huge ...); an effect with no range (KILL, ECHO, PITCH: choices or a pitch) keeps its amount. It goes
+ * back to -1 when the effect is let go of (no holder, not latched) */
+void pd_punch_drive(void *p, unsigned fx, int32_t v);
+extern const int16_t PD_PUNCH_RANGE[PD_PUNCH_FX][2];      /* gentle, hot; -1: none */
 int pd_punch_is_on(const void *p, unsigned fx);           /* held or latched */
 int pd_punch_is_latched(const void *p, unsigned fx);
 int pd_punch_active(const void *p);                       /* anything on, or a tail still ringing */
