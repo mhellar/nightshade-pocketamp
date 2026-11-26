@@ -553,7 +553,8 @@ static void reset_value(void)
         if (r != PD_AMP_MODEL)                           /* (L+R on MODEL does not switch the amp off) */
             unit_set(&fx_u[AMP_SLOT], r, KINDS[K_AMP].p[r].def);
     } else if (ui.page == P_HOME && ui.home_focus == TAPE_FOCUS) {
-        ui.loop_level = 32767;
+        ui.loop_level = 24576;                               /* GRAB MIX 75 %: a grab doubles what plays */
+    eng.looper.dsp->set_param(eng.looper.state, PD_LOOP_LEVEL, ui.loop_level);
         eng.looper.dsp->set_param(eng.looper.state, PD_LOOP_LEVEL, ui.loop_level);
     } else if (ui.page == P_SOURCE && r >= SRC_ROW) {
         unit_set(src_unit(), r - SRC_ROW, KINDS[src_unit()->kind].p[r - SRC_ROW].def);
@@ -1038,29 +1039,41 @@ static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
  * and the transport: REC record / close / overdub, PLAY play (stopped) or out of overdub, STOP stop, CYCLE DROP
  * GRID / FREE, << >> held the hand turning the record back / forward, TRACK < > the technique, MARKER < > PUNCH's bank */
 #define NANO_CH 2u
-/* the 303 (strips 1..3) and GRAB (strips 6, 7): the last beat / 2 beats / bar / 2 bars of what plays, off the
- * looper's rolling half, snapped to the 303's bar line, made the loop for the deck */
-#include "pd_bass.h"
-static pd_node b303;                                       /* dsp NULL: none */
+/* WOB, the wobble bass (strips 1..3), and GRAB (strips 6, 7): the last beat / 2 beats / bar / 2 bars of what
+ * plays, off the looper's rolling half, snapped to WOB's bar line, made the loop for the deck */
+#include "pd_wob.h"
+static pd_node wob;                                        /* dsp NULL: none */
 static uint8_t grab_len = 2;
 static int8_t nano_hand_last = -1;                         /* fader 6, the hand, as fader 5 */
 static const char *const GRAB_LEN_NAME[4] = { "1 BEAT", "2 BEATS", "1 BAR", "2 BARS" };
-static void b303_choice(unsigned id, int n, int dir)
+static void wob_choice_set(unsigned id, int n, int c)
 {
-    int32_t c = pd_clamp((pd_bass_get(b303.state, id) * n >> 15) + dir, 0, n - 1);
-    b303.dsp->set_param(b303.state, id, (int32_t)(((2 * c + 1) * 32768) / (2 * n)));
+    wob.dsp->set_param(wob.state, id, (int32_t)(((2 * c + 1) * 32768) / (2 * n)));
 }
-static void b303_cycle(unsigned id)                        /* 0, 25, 50, 75, 100 %, round */
+static int wob_choice(unsigned id, int n) { return pd_wob_get(wob.state, id) * n >> 15; }
+static void wob_transpose(int dir)                          /* a semitone, across the octaves (-2 .. +1) */
 {
-    int32_t v = pd_bass_get(b303.state, id) + 8192;
-    b303.dsp->set_param(b303.state, id, v > PD_PARAM_MAX + 100 ? 0 : v > PD_PARAM_MAX ? PD_PARAM_MAX : v);
+    int r = wob_choice(PD_WUB_ROOT, 12) + dir, o = pd_wob_get_octave(wob.state);
+    if (r > 11 && o < 1) {
+        r = 0;
+        pd_wob_octave(wob.state, 1);
+    } else if (r < 0 && o > -2) {
+        r = 11;
+        pd_wob_octave(wob.state, -1);
+    }
+    wob_choice_set(PD_WUB_ROOT, 12, pd_clamp(r, 0, 11));
+}
+static void wob_growl(int32_t v)                            /* GROWL: the FM and the drive, and the vowel with them */
+{
+    wob.dsp->set_param(wob.state, PD_WUB_GROWL, v);
+    wob.dsp->set_param(wob.state, PD_WUB_VOWEL, 9830 + (v * 19661 >> 15));   /* 30 .. 90 % */
 }
 /* GRAB: 0, or -1 (nothing rolled yet); *took: the samples taken */
 static int grab_now(uint32_t *took)
 {
     uint32_t since = 0, bar;
-    if (b303.dsp && pd_bass_running(b303.state))
-        bar = pd_bass_bar(b303.state, &since);
+    if (wob.dsp && pd_wob_running(wob.state))
+        bar = pd_wob_bar(wob.state, &since);
     else
         bar = (uint32_t)PD_FS * 2400u / (ui.bpm10 ? ui.bpm10 : 1200u);   /* four beats at the tempo */
     uint32_t n = grab_len == 0 ? bar / 4u : grab_len == 1 ? bar / 2u : grab_len == 2 ? bar : bar * 2u;
@@ -1101,38 +1114,32 @@ static void nano_readout(uint8_t d1, uint8_t d2)
     if (!knob && d1 >= 32 && !on)
         return;                                                           /* (a release says nothing) */
     if (d1 < 24 || (d1 >= 32 && d1 < 40) || (d1 >= 48 && d1 < 56) || (d1 >= 64 && d1 < 72)) {
-        if (c < 3 && b303.dsp) {
-            static const uint8_t FAD[3] = { PD_BASS_CUTOFF, PD_BASS_ENVMOD, 0xFF };
-            static const uint8_t KNB[3] = { PD_BASS_RESO, PD_BASS_DECAY, PD_BASS_DRIVE };
-            const void *b = b303.state;
+        if (c < 3 && wob.dsp) {
+            static const uint8_t FAD[3] = { PD_WUB_CUTOFF, PD_WUB_DEPTH, 0xFF };
+            static const uint8_t KNB[3] = { PD_WUB_RESO, PD_WUB_RATE, PD_WUB_GROWL };
+            const void *b = wob.state;
             if (grp == 0 && FAD[c] == 0xFF) {
-                put_s(put_u(v, pct(pd_bass_get_level(b))), "%");
-                toast3("303 LEVEL", v, "");
+                put_s(put_u(v, pct(pd_wob_get_level(b))), "%");
+                toast3("WOB LEVEL", v, "");
             } else if (knob) {
                 unsigned id = grp == 0 ? FAD[c] : KNB[c];
-                pd_bass_value_text(id, pd_bass_get(b, id), v);
-                toast3("303", PD_BASS_PARAM_NAME[id], v);
+                pd_wob_value_text(id, pd_wob_get(b, id), v);
+                toast3("WOB", PD_WUB_PARAM_NAME[id], v);
             } else {
                 switch (d1) {
-                case 32: toast3("303", pd_bass_running(b) ? "RUN" : "STOP", ""); break;
-                case 48: toast3("303", "NEW LINE", ""); break;
-                case 64: toast3("303", pd_bass_get(b, PD_BASS_WAVE) > 16384 ? "SQUARE" : "SAW", ""); break;
-                case 33: case 49: {
-                    unsigned id = d1 == 33 ? PD_BASS_SLIDES : PD_BASS_ACCENTS;
-                    put_s(put_u(v, pct(pd_bass_get(b, id))), "%");
-                    toast3("303", PD_BASS_PARAM_NAME[id], v);
+                case 32: toast3("WOB", pd_wob_running(b) ? "RUN" : "STOP", ""); break;
+                case 48: toast3("WOB", "NEW RIFF", ""); break;
+                case 64: toast3("WOB SHAPE", PD_WUB_SHAPE_NAME[wob_choice(PD_WUB_SHAPE, PD_WUB_SHAPES)], ""); break;
+                case 33: case 49: toast3("WOB RATE", PD_WUB_RATE_NAME[pd_wob_rate_now(b) & 7], ""); break;
+                case 65: toast3("HOLD NOTE", OFF_ON[pd_wob_holding(b) != 0], ""); break;
+                case 34: case 50: {
+                    int o = pd_wob_get_octave(b);
+                    char *d = put_s(v, PD_WUB_NOTE_NAME[wob_choice(PD_WUB_ROOT, 12)]);
+                    put_u(d, (uint32_t)(2 + o));
+                    toast3("WOB KEY", v, "");
                     break;
                 }
-                case 65: {
-                    int o = pd_bass_get_octave(b);
-                    v[0] = o < 0 ? '-' : '+';
-                    v[1] = (char)('0' + (o < 0 ? -o : o));
-                    v[2] = 0;
-                    toast3("303 OCTAVE", v, "");
-                    break;
-                }
-                case 34: case 50: toast3("303 ROOT", PD_BASS_NOTE_NAME[pd_bass_get(b, PD_BASS_ROOT) * 12 >> 15], ""); break;
-                case 66: toast3("303", "MUTATE", ""); break;
+                case 66: toast3("WOB", "MUTATE", ""); break;
                 default: break;
                 }
             }
@@ -1244,25 +1251,29 @@ static int nano_midi_do(uint8_t st, uint8_t d1, uint8_t d2)
                                         : nano_held[(d1 - 32u) >> 5] & ~(1u << (d1 & 31u));
     void *dk = eng.deck.state;
     if (d1 < 24 || (d1 >= 32 && d1 < 40) || (d1 >= 48 && d1 < 56) || (d1 >= 64 && d1 < 72)) {
-        if (c < 3 && b303.dsp) {                                          /* the 303 */
-            static const uint8_t FAD[3] = { PD_BASS_CUTOFF, PD_BASS_ENVMOD, 0xFF };
-            static const uint8_t KNB[3] = { PD_BASS_RESO, PD_BASS_DECAY, PD_BASS_DRIVE };
-            void *b = b303.state;
-            if (grp == 0 && FAD[c] == 0xFF)
-                pd_bass_level(b, v);
-            else if (grp == 0 || grp == 16)
-                b303.dsp->set_param(b, grp == 0 ? FAD[c] : KNB[c], v);
+        if (c < 3 && wob.dsp) {                                           /* WOB */
+            static const uint8_t FAD[3] = { PD_WUB_CUTOFF, PD_WUB_DEPTH, 0xFF };
+            static const uint8_t KNB[3] = { PD_WUB_RESO, PD_WUB_RATE, 0xFE };
+            void *b = wob.state;
+            uint8_t id = grp == 0 ? FAD[c] : KNB[c];
+            if (grp == 0 || grp == 16) {
+                if (id == 0xFF)
+                    pd_wob_level(b, v);
+                else if (id == 0xFE)
+                    wob_growl(v);
+                else
+                    wob.dsp->set_param(b, id, v);
+            } else if (d1 == 33 || d1 == 49)                              /* held: 1/16, 1/8T */
+                pd_wob_hold_rate(b, on ? (d1 == 33 ? 6 : 5) : -1);
             else if (on) {
                 switch (d1) {
-                case 32: pd_bass_run(b, !pd_bass_running(b)); break;
-                case 48: pd_bass_new(b); break;
-                case 64: b303.dsp->set_param(b, PD_BASS_WAVE, pd_bass_get(b, PD_BASS_WAVE) > 16384 ? 0 : PD_PARAM_MAX); break;
-                case 33: b303_cycle(PD_BASS_SLIDES); break;
-                case 49: b303_cycle(PD_BASS_ACCENTS); break;
-                case 65: pd_bass_octave(b, pd_bass_get_octave(b) >= 1 ? -3 : 1); break;
-                case 34: b303_choice(PD_BASS_ROOT, 12, -1); break;
-                case 50: b303_choice(PD_BASS_ROOT, 12, 1); break;
-                case 66: pd_bass_mutate(b); break;
+                case 32: pd_wob_run(b, !pd_wob_running(b)); break;
+                case 48: pd_wob_new(b); break;
+                case 64: wob_choice_set(PD_WUB_SHAPE, PD_WUB_SHAPES, (wob_choice(PD_WUB_SHAPE, PD_WUB_SHAPES) + 1) % PD_WUB_SHAPES); break;
+                case 65: pd_wob_hold_note(b, !pd_wob_holding(b)); break;
+                case 34: wob_transpose(-1); break;
+                case 50: wob_transpose(1); break;
+                case 66: pd_wob_mutate(b); break;
                 default: break;
                 }
             }
@@ -1415,13 +1426,13 @@ static int nano_led(unsigned cc)
         default: return held;                                                          /* << >> */
         }
     }
-    if (c < 3 && b303.dsp) {
+    if (c < 3 && wob.dsp) {
         if (cc == 32)
-            return pd_bass_running(b303.state);
+            return pd_wob_running(wob.state);
         if (cc == 64)
-            return pd_bass_get(b303.state, PD_BASS_WAVE) > 16384;
+            return wob_choice(PD_WUB_SHAPE, PD_WUB_SHAPES) != 0;
         if (cc == 65)
-            return pd_bass_get_octave(b303.state) != 0;
+            return pd_wob_holding(wob.state);
         return held;
     }
     if (c == 5 && grp == 32)
@@ -2002,10 +2013,10 @@ static void fill_hold(uint32_t now)
 void app_frame(uint32_t now)
 {
     frame_now = now;
-    if (b303.dsp)
-        pd_bass_tempo(b303.state, ui.bpm10);             /* the 303 at the tempo (MENU > TEMPO, or the loop's) */
+    if (wob.dsp)
+        pd_wob_tempo(wob.state, ui.bpm10);               /* WOB at the tempo (MENU > TEMPO, or the loop's) */
     fill_hold(now);
-    mdl.source = eng.source == PD_SRC_INPUT || eng.thru ? UI_SRC_INPUT : UI_SRC_INSTRUMENT;   /* (the 303: the input heard through it) */
+    mdl.source = eng.source == PD_SRC_INPUT || eng.thru ? UI_SRC_INPUT : UI_SRC_INSTRUMENT;   /* (WOB: the input heard through it) */
     fill_loop();
     fill_tempo();
     fill_tuner(now);
@@ -2088,17 +2099,13 @@ void app_init(uint32_t palette)
 #endif
     if (pd_node_make(&eng.punch, &arena, &PD_PUNCH, PD_FS))
         eng.punch.dsp = NULL;                            /* no room: no PUNCH (MENU says so) */
-    if (pd_node_make(&b303, &arena, &PD_BASS, PD_FS))   /* the 303: the source, the input heard beside it */
-        b303.dsp = NULL;
+    if (pd_node_make(&wob, &arena, &PD_WUB, PD_FS))     /* WOB: the source, the input heard beside it */
+        wob.dsp = NULL;
     else {
-        eng.instrument = b303;                           /* (synth_u keeps the synthesizer's node, unheard) */
+        eng.instrument = wob;                            /* (synth_u keeps the synthesizer's node, unheard) */
         eng.thru = 1;
         pd_engine_select(&eng, PD_SRC_INSTRUMENT);
-        b303.dsp->set_param(b303.state, PD_BASS_CHOPS, 0);   /* a plain 303: no chops, no tube */
-        b303.dsp->set_param(b303.state, PD_BASS_CHOP_LEVEL, 0);
-        b303.dsp->set_param(b303.state, PD_BASS_DRIVE, 0);
-        b303.dsp->set_param(b303.state, PD_BASS_INPUT, PD_PARAM_MAX);
-        pd_bass_level(b303.state, 22938);                /* 70 % */
+        pd_wob_level(wob.state, 18022);                  /* 55 %: room for a grab on top */
     }
     pd_looper_roll(eng.looper.state, 1);                 /* GRAB: the rolling half */
     grab_len = 2;

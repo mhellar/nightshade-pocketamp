@@ -55,7 +55,7 @@ int pd_looper_rewriting(const void *state);     /* playing, and wear or evolve w
  * front half is free (empty, or the loop fits in it); GRAB takes the n samples that ended `back` samples ago and
  * makes them the loop (in the front half: decoded and re-encoded, PD_LOOPER_GRAB_RATE samples a call), then plays
  * it from where it would be now, so a grab ending on a bar line plays on the beat. The loop before it fades out. */
-#define PD_LOOPER_GRAB_RATE 768u
+#define PD_LOOPER_GRAB_RATE 512u
 void pd_looper_roll(void *state, int on);
 uint32_t pd_looper_roll_room(const void *state);   /* the most a grab can take now (0: nothing rolled yet) */
 int pd_looper_grab(void *state, uint32_t n, uint32_t back);   /* 0, or -1: not that much rolled */
