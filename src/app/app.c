@@ -1006,22 +1006,20 @@ static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
     return ui.page == P_PUNCH;                           /* on the page, the deck hears none of it */
 }
 
-/* a KORG nanoKONTROL2 (factory CCs; midi_bridge.py moves it to channel 3): eight strips of fader / knob / S M R.
- * The faders punch: fader n holds effect n of PUNCH's bank on screen (MARKER < > the bank), off at the bottom, pushed
- * up harder and harder (pd_punch_drive: STUTTER shorter, LOWPASS shut, REVERB huge ...).
- *   1..3 EFX1..3  knob value 1, S on / off, M next type, R previous type
- *   4    AMP      knob GAIN, S on / off (MODEL OFF), M next model, R previous
- *   5    TAPE     knob the tape's level, S record / close / overdub, M stop, R clear (stopped)
- *   6    DECK     knob PITCH, S the technique held, M BACKSPIN, R BRAKE
- *   7    DECK     knob TORQUE, S FREEZE held, M CUT held, R HAMSTER on / off
- *   8    MASTER   knob the volume, S PUNCH page / HOME, M latch the effect played last, R let go of everything latched
+/* a KORG nanoKONTROL2 (factory CCs; midi_bridge.py moves it to channel 3): eight strips of fader / knob / S M R,
+ *   1..3 EFX1..3  knob value 1, fader value 2, S on / off, M next type, R previous type
+ *   4    AMP      knob GAIN, fader LEVEL, S on / off (MODEL OFF), M next model, R previous
+ *   5    TAPE     knob the input's GAIN, fader the tape's level, S record / close / overdub, M stop, R clear (stopped)
+ *   6    DECK     knob PITCH, fader LEVEL, S the technique held, M BACKSPIN, R BRAKE
+ *   7    DECK     knob TORQUE, fader REACH, S FREEZE held, M CUT held, R HAMSTER on / off
+ *   8    MASTER   knob PUNCH's amount (the pad played last), fader the volume, S PUNCH page / HOME, M latch the
+ *                 pad played last, R let go of everything latched
  * and the transport: REC record / close / overdub, PLAY play (stopped) or out of overdub, STOP stop, CYCLE DROP
  * GRID / FREE, << >> held the hand turning the record back / forward, TRACK < > the technique, MARKER < > PUNCH's bank */
 #define NANO_CH 2u
 static uint8_t nano_jog;                              /* 1: << held, 2: >> held */
 static uint8_t slot_last[NSLOT];                      /* the type an EFX slot had before S turned it off */
 static uint8_t amp_last = PD_AMP_CLEAN;
-static int8_t nano_fader_fx[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };   /* the effect each fader holds */
 static uint32_t nano_held[2];                         /* a bit per button CC 32 .. 95, held now */
 
 static void nano_slot_type(unsigned i, int dir)       /* the next / previous effect that fits in the arena */
@@ -1045,32 +1043,13 @@ static int nano_midi(uint8_t st, uint8_t d1, uint8_t d2)
         nano_held[(d1 - 32u) >> 5] = on ? nano_held[(d1 - 32u) >> 5] | 1u << (d1 & 31u)
                                         : nano_held[(d1 - 32u) >> 5] & ~(1u << (d1 & 31u));
     void *dk = eng.deck.state;
-    if (d1 < 8) {                                                         /* the faders punch */
-        if (!eng.punch.dsp)
-            return 1;
-        if (d2 <= 2) {                                                    /* at the bottom: let go */
-            if (nano_fader_fx[d1] >= 0)
-                pd_punch_hold(eng.punch.state, (unsigned)nano_fader_fx[d1], PD_PH_FADER, 0);
-            nano_fader_fx[d1] = -1;
-            return 1;
-        }
-        if (nano_fader_fx[d1] < 0) {                                      /* up from the bottom: this bank's effect */
-            unsigned f = ui.row[P_PUNCH] / PD_PUNCH_BANK * PD_PUNCH_BANK + d1;
-            nano_fader_fx[d1] = (int8_t)f;
-            pd_punch_hold(eng.punch.state, f, PD_PH_FADER, 1);
-            midi_punch_last = (int8_t)f;
-            if (k.punch_fx < 0)
-                ui.row[P_PUNCH] = (uint8_t)f;                             /* the screen follows */
-        }
-        pd_punch_drive(eng.punch.state, (unsigned)nano_fader_fx[d1], ((int32_t)d2 - 3) * PD_PARAM_MAX / 124);
-        return 1;
-    }
-    if ((d1 >= 16 && d1 < 24) || (d1 >= 32 && d1 < 40) || (d1 >= 48 && d1 < 56) || (d1 >= 64 && d1 < 72)) {
+    if (d1 < 24 || (d1 >= 32 && d1 < 40) || (d1 >= 48 && d1 < 56) || (d1 >= 64 && d1 < 72)) {
         if (c < NSLOT) {                                                  /* EFX1..3 */
             unit_t *u = &fx_u[c];
-            if (grp == 16) {
-                if (slot_kind[c] != SK_OFF && !KINDS[u->kind].p[0].choices)
-                    unit_set(u, 0, v);
+            if (grp == 0 || grp == 16) {
+                unsigned pi = grp == 16 ? 0u : 1u;
+                if (slot_kind[c] != SK_OFF && pi < KINDS[u->kind].np && !KINDS[u->kind].p[pi].choices)
+                    unit_set(u, pi, v);
             } else if (on && grp == 32) {
                 if (slot_kind[c] == SK_OFF)
                     slot_set(c, slot_last[c] ? slot_last[c] : K_DRIVE);
@@ -1083,8 +1062,8 @@ static int nano_midi(uint8_t st, uint8_t d1, uint8_t d2)
         } else if (c == 3) {                                              /* AMP */
             unit_t *u = &fx_u[AMP_SLOT];
             unsigned m = amp_model();
-            if (grp == 16)
-                unit_set(u, PD_AMP_GAIN, v);
+            if (grp == 0 || grp == 16)
+                unit_set(u, grp == 16 ? PD_AMP_GAIN : PD_AMP_LEVEL, v);
             else if (on && grp == 32) {
                 if (m != PD_AMP_OFF)
                     amp_last = (uint8_t)m;
@@ -1096,7 +1075,9 @@ static int nano_midi(uint8_t st, uint8_t d1, uint8_t d2)
             }
         } else if (c == 4) {                                              /* TAPE */
             int ls = pd_looper_state(eng.looper.state);
-            if (grp == 16) {
+            if (grp == 16)
+                unit_set(&input_u, PD_IN_GAIN, v / 2);                     /* 0 .. 4x */
+            else if (grp == 0) {
                 ui.loop_level = v;
                 eng.looper.dsp->set_param(eng.looper.state, PD_LOOP_LEVEL, v);
             } else if (on && grp == 32)
@@ -1106,8 +1087,8 @@ static int nano_midi(uint8_t st, uint8_t d1, uint8_t d2)
             else if (on && grp == 64 && (ls == PD_LOOP_STOP || ls == PD_LOOP_EMPTY))
                 pd_looper_clear(eng.looper.state);
         } else if (c == 5) {                                              /* DECK */
-            if (grp == 16)
-                eng.deck.dsp->set_param(dk, PD_DECK_PITCH, v);
+            if (grp == 0 || grp == 16)
+                eng.deck.dsp->set_param(dk, grp == 16 ? PD_DECK_PITCH : PD_DECK_LEVEL, v);
             else if (grp == 32)
                 pd_deck_scratch(dk, on && deck_ready());
             else if (on && grp == 48 && deck_ready())
@@ -1115,8 +1096,8 @@ static int nano_midi(uint8_t st, uint8_t d1, uint8_t d2)
             else if (on && grp == 64 && deck_ready())
                 pd_deck_brake(dk);
         } else if (c == 6) {                                              /* DECK */
-            if (grp == 16)
-                eng.deck.dsp->set_param(dk, PD_DECK_TORQUE, v);
+            if (grp == 0 || grp == 16)
+                eng.deck.dsp->set_param(dk, grp == 16 ? PD_DECK_TORQUE : PD_DECK_REACH, v);
             else if (grp == 32)
                 pd_deck_freeze(dk, on);
             else if (grp == 48)
@@ -1124,11 +1105,14 @@ static int nano_midi(uint8_t st, uint8_t d1, uint8_t d2)
             else if (on)
                 pd_deck_hamster(dk, midi_ham ^= 1u);
         } else {                                                          /* MASTER, PUNCH */
-            if (grp == 16)
+            if (grp == 0)
                 ui.master = eng.master = v;
             else if (!eng.punch.dsp)
                 ;
-            else if (on && grp == 32)
+            else if (grp == 16) {
+                if (midi_punch_last >= 0)
+                    pd_punch_amount(eng.punch.state, (unsigned)midi_punch_last, v);
+            } else if (on && grp == 32)
                 go(ui.page == P_PUNCH ? P_HOME : P_PUNCH);
             else if (on && grp == 48 && midi_punch_last >= 0)
                 pd_punch_latch(eng.punch.state, (unsigned)midi_punch_last,
