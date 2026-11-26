@@ -952,6 +952,25 @@ static int8_t midi_pad_fx[PD_PUNCH_BANK];             /* the effect each pad hol
 static volatile uint32_t midi_seen_n;
 static volatile uint8_t midi_seen[3];
 static uint32_t midi_shown_n, midi_shown_t, frame_now;
+/* what a controller just did, for the screen (ui toast) until toast_t + TOAST_MS */
+#define TOAST_MS 2000u
+static char toast_txt[28];
+static uint32_t toast_t;
+static void toast3(const char *a, const char *b, const char *c)
+{
+    char *d = toast_txt, *e = toast_txt + sizeof toast_txt - 1;
+    const char *w[3] = { a, b, c };
+    for (int i = 0; i < 3; i++) {
+        if (!w[i] || !w[i][0])
+            continue;
+        if (d > toast_txt && d < e)
+            *d++ = ' ';
+        for (const char *q = w[i]; *q && d < e; q++)
+            *d++ = *q;
+    }
+    *d = 0;
+    toast_t = frame_now ? frame_now : 1u;
+}
 
 static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
 {
@@ -983,6 +1002,7 @@ static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
             midi_pad_fx[i] = (int8_t)f;
             pd_punch_drive(eng.punch.state, f, (int32_t)d2 * PD_PARAM_MAX / 127);   /* how hard: the velocity, */
             pd_punch_hold(eng.punch.state, f, PD_PH_MIDI, 1);
+            toast3(PD_PUNCH_NAME[f], "", "");
             midi_punch_last = (int8_t)f;
             if (k.punch_fx < 0)
                 ui.row[P_PUNCH] = (uint8_t)f;            /* the screen follows the pads */
@@ -1034,7 +1054,109 @@ static void nano_slot_type(unsigned i, int dir)       /* the next / previous eff
     }
 }
 
+static void row_param(ui_row_t *r, const unit_t *u, unsigned i);
+/* the readout of a nanoKONTROL2 control just handled: what it changed, read back from the state */
+static void nano_readout(uint8_t d1, uint8_t d2)
+{
+    unsigned c = d1 & 7u, grp = d1 & ~7u;
+    int on = d2 >= 64, knob = grp == 0 || grp == 16;
+    char v[12];
+    ui_row_t t;
+    void *dk = eng.deck.state;
+    if (!knob && d1 >= 32 && !on)
+        return;                                                           /* (a release says nothing) */
+    if (d1 < 24 || (d1 >= 32 && d1 < 40) || (d1 >= 48 && d1 < 56) || (d1 >= 64 && d1 < 72)) {
+        if (c < NSLOT) {
+            unsigned kd = slot_kind[c];
+            if (kd == SK_OFF)
+                toast3(SLOT_NAMES[c], "OFF", "");
+            else if (knob) {
+                unsigned pi = grp == 16 ? 0u : 1u;
+                if (pi >= KINDS[fx_u[c].kind].np)
+                    return;
+                row_param(&t, &fx_u[c], pi);
+                toast3(KINDS[kd].name, KINDS[fx_u[c].kind].p[pi].name, t.value);
+            } else
+                toast3(SLOT_NAMES[c], KINDS[kd].name, "");
+        } else if (c == 3) {
+            if (knob) {
+                put_s(put_u(v, pct(fx_u[AMP_SLOT].v[grp == 16 ? PD_AMP_GAIN : PD_AMP_LEVEL])), "%");
+                toast3("AMP", grp == 16 ? "GAIN" : "LEVEL", v);
+            } else
+                toast3("AMP", AMP_MODELS[amp_model() % PD_AMP_MODELS], "");
+        } else if (c == 4) {
+            if (grp == 16) {
+                put_s(put_u(v, pct(ui.loop_level)), "%");
+                toast3("TAPE LEVEL", v, "");
+            } else if (grp == 0)
+                toast3("SCRUB", "", "");
+            else if (grp == 32)
+                toast3("WEAR", OFF_ON[pd_looper_wearing(eng.looper.state) != 0], "");
+            else if (grp == 48)
+                toast3("EVOLVE", OFF_ON[pd_looper_evolving(eng.looper.state) != 0], "");
+            else
+                toast3("TAPE", pd_looper_state(eng.looper.state) == PD_LOOP_EMPTY ? "CLEARED" : "STOP IT TO CLEAR", "");
+        } else if (c == 5 || c == 6) {
+            static const char *const KN[2][2] = { { "DECK LEVEL", "DECK PITCH" }, { "REACH", "TORQUE" } };
+            static const char *const BT[2][3] = { { "SCRATCH", "BACKSPIN", "BRAKE" }, { "FREEZE", "CUT", "HAMSTER" } };
+            if (knob) {
+                put_s(put_u(v, pct((int32_t)d2 * PD_PARAM_MAX / 127)), "%");
+                toast3(KN[c - 5][grp == 16], v, "");
+            } else if (c == 6 && grp == 64)
+                toast3("HAMSTER", OFF_ON[midi_ham & 1u], "");
+            else
+                toast3(BT[c - 5][(grp - 32) / 16], "", "");
+        } else {
+            if (grp == 0) {
+                put_s(put_u(v, pct(ui.master)), "%");
+                toast3("VOLUME", v, "");
+            } else if (!eng.punch.dsp)
+                toast3("NO PUNCH", "", "");
+            else if (grp == 16) {
+                if (midi_punch_last < 0) {
+                    toast3("PLAY A PAD FIRST", "", "");
+                    return;
+                }
+                pd_punch_value_text((unsigned)midi_punch_last, pd_punch_get_amount(eng.punch.state, (unsigned)midi_punch_last), v);
+                toast3(PD_PUNCH_NAME[midi_punch_last], PD_PUNCH_KNOB[midi_punch_last], v);
+            } else if (grp == 32)
+                toast3(ui.page == P_PUNCH ? "PUNCH PAGE" : "HOME", "", "");
+            else if (grp == 48 && midi_punch_last >= 0)
+                toast3(PD_PUNCH_NAME[midi_punch_last],
+                       pd_punch_is_latched(eng.punch.state, (unsigned)midi_punch_last) ? "LATCHED" : "LET GO", "");
+            else if (grp == 64)
+                toast3("PUNCH", "ALL LET GO", "");
+        }
+        return;
+    }
+    switch (d1) {
+    case 45: case 41: case 42: {
+        static const char *const LS[] = { "EMPTY", "RECORDING", "PLAYING", "OVERDUB", "STOPPED" };
+        int ls = pd_looper_state(eng.looper.state);
+        toast3("LOOP", LS[ls >= 0 && ls < 5 ? ls : 0], "");
+        break;
+    }
+    case 46: toast3("DROP", OFF_ON[midi_drop & 1u], ""); break;
+    case 43: case 44: toast3("JOG", d1 == 44 ? ">>" : "<<", ""); break;
+    case 58: case 59: toast3("TECHNIQUE", PD_TECH_NAME[pd_deck_get_technique(dk)], ""); break;
+    case 61: case 62:
+        if (eng.punch.dsp)
+            toast3("PADS", PD_PUNCH_BANK_NAME[ui.row[P_PUNCH] / PD_PUNCH_BANK], "");
+        break;
+    default: break;
+    }
+}
+
+static int nano_midi_do(uint8_t st, uint8_t d1, uint8_t d2);
 static int nano_midi(uint8_t st, uint8_t d1, uint8_t d2)
+{
+    int r = nano_midi_do(st, d1, d2);
+    if (r && (st & 0xF0u) == 0xB0u && (st & 0x0Fu) == NANO_CH)
+        nano_readout(d1, d2);
+    return r;
+}
+
+static int nano_midi_do(uint8_t st, uint8_t d1, uint8_t d2)
 {
     if ((st & 0x0Fu) != NANO_CH || (st & 0xF0u) != 0xB0u)
         return (st & 0x0Fu) == NANO_CH;
@@ -1781,6 +1903,7 @@ void app_frame(uint32_t now)
     mdl.cpu_pct = eng.load.budget ? (uint8_t)(eng.load.peak * 100u / eng.load.budget) : 0;
     eng.load.peak = 0;
     fill_page();
+    mdl.toast = toast_t && now - toast_t < TOAST_MS ? toast_txt : NULL;   /* a controller's readout, on any page */
     mdl.menu_open = 0;
     ui_draw(&mdl);
 }

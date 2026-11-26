@@ -823,6 +823,14 @@ void ui_palette(uint32_t i) { palette_set(i % NPALETTES); }
 const char *ui_palette_name(uint32_t i) { return UI_PALETTES[i % NPALETTES].name; }
 uint32_t ui_palette_count(void) { return NPALETTES; }
 
+/* a controller's readout: a bar over the footer, whatever the page */
+static void toast(const char *t)
+{
+    cv_rect(0, FOOT_Y, W, H - FOOT_Y, T_BG);
+    cv_rrect(6, FOOT_Y + 4, W - 12, H - FOOT_Y - 8, 6, T_THEME, T_BG);
+    cv_text_in(6, FOOT_Y + 12, W - 12, &AF_M, t, T_BG, T_THEME);
+}
+
 static void draw_screen(const ui_model_t *m)
 {
     if (m->page == UI_PAGE_LIST)
@@ -831,6 +839,8 @@ static void draw_screen(const ui_model_t *m)
         tuner_page(m);
     else
         home(m);
+    if (m->toast && m->toast[0])
+        toast(m->toast);
 }
 
 /* a strip's pixels hashed (FNV-1a over its words): a strip that comes out as it was is not sent again (the panel's

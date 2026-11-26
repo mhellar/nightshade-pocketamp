@@ -97,6 +97,8 @@ typedef struct {
     uint8_t tuner_ok, tuner_note;
     int16_t tuner_cents10;
     uint32_t tuner_hz10;
+    /* what a controller (the nanoKONTROL2, the pads) just did, over the footer on any page ("DELAY MIX 40%"); NULL: none */
+    const char *toast;
 } ui_model_t;
 
 void ui_init(uint32_t palette);
