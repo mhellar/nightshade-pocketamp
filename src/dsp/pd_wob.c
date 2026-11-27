@@ -17,7 +17,7 @@ static const char *const SCALE_NAME[PD_WUB_SCALES] = { "MINOR", "PHRYGIAN" };
 const char *const PD_WUB_VOICE_NAME[PD_WUB_VOICES] = { "WOBBLE", "RIDDIM", "GROWL" };
 /* RIDDIM bounces in triplets: the riff's rates, as RIDDIM plays them */
 static const uint8_t RIDDIM_RATE[PD_WUB_RATES] = { 3, 3, 5, 3, 5, 5, 6, 6 };
-static const int16_t VOICE_GAIN[PD_WUB_VOICES] = { 32767, 17000, 26000 };   /* about level with each other */
+static const int16_t VOICE_GAIN[PD_WUB_VOICES] = { 32767, 22100, 14600 };   /* level on a small speaker, over six settings */
 
 static const uint8_t RATE_U[PD_WUB_RATES] = { 96, 48, 24, 16, 12, 8, 6, 3 };   /* a cycle, in 1/24 beats */
 /* the riff's notes: semitones over the root, weighted (root most) */
@@ -216,7 +216,7 @@ static void wob_process(void *st, const pd_sample *in, pd_sample *out, unsigned 
             pd_svf_set(&w->f1, 12845 + ((17192 - 12845) * lf >> 15), 27000);      /* the vowel: U .. A */
             pd_svf_set(&w->f2, 17897 + ((19614 - 17897) * lf >> 15), 27000);
         } else if (vc == 1) {
-            cut = w->p[PD_WUB_CUTOFF] + 9000;                               /* RIDDIM: open; the gate moves */
+            cut = 14000 + (w->p[PD_WUB_CUTOFF] * 5 >> 3);                     /* RIDDIM: open (300 Hz .. 7 kHz); the gate moves */
         } else {
             int32_t pos = 16384 + (((lf - 16384) * depth) >> 15);           /* GROWL: the vowel, U .. E, DEPTH wide */
             cut = w->p[PD_WUB_CUTOFF] + 10000;
