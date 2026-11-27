@@ -1129,7 +1129,7 @@ static void nano_readout(uint8_t d1, uint8_t d2)
                 switch (d1) {
                 case 32: toast3("WOB", pd_wob_running(b) ? "RUN" : "STOP", ""); break;
                 case 48: toast3("WOB", "NEW RIFF", ""); break;
-                case 64: toast3("WOB SHAPE", PD_WUB_SHAPE_NAME[wob_choice(PD_WUB_SHAPE, PD_WUB_SHAPES)], ""); break;
+                case 64: toast3("BASS", PD_WUB_VOICE_NAME[pd_wob_get_voice(b) % PD_WUB_VOICES], ""); break;
                 case 33: case 49: toast3("WOB RATE", PD_WUB_RATE_NAME[pd_wob_rate_now(b) & 7], ""); break;
                 case 65: toast3("HOLD NOTE", OFF_ON[pd_wob_holding(b) != 0], ""); break;
                 case 34: case 50: {
@@ -1269,7 +1269,7 @@ static int nano_midi_do(uint8_t st, uint8_t d1, uint8_t d2)
                 switch (d1) {
                 case 32: pd_wob_run(b, !pd_wob_running(b)); break;
                 case 48: pd_wob_new(b); break;
-                case 64: wob_choice_set(PD_WUB_SHAPE, PD_WUB_SHAPES, (wob_choice(PD_WUB_SHAPE, PD_WUB_SHAPES) + 1) % PD_WUB_SHAPES); break;
+                case 64: pd_wob_voice(b, (pd_wob_get_voice(b) + 1u) % PD_WUB_VOICES); break;   /* the voice */
                 case 65: pd_wob_hold_note(b, !pd_wob_holding(b)); break;
                 case 34: wob_transpose(-1); break;
                 case 50: wob_transpose(1); break;
@@ -1430,7 +1430,7 @@ static int nano_led(unsigned cc)
         if (cc == 32)
             return pd_wob_running(wob.state);
         if (cc == 64)
-            return wob_choice(PD_WUB_SHAPE, PD_WUB_SHAPES) != 0;
+            return pd_wob_get_voice(wob.state) != 0;                                   /* lit: RIDDIM or GROWL */
         if (cc == 65)
             return pd_wob_holding(wob.state);
         return held;

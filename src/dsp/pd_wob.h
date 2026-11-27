@@ -18,6 +18,7 @@ enum {
 #define PD_WUB_RATES 8                       /* 1/1 1/2 1/4 1/4T 1/8 1/8T 1/16 1/32 */
 #define PD_WUB_SHAPES 3                      /* SINE (wub), SAW (wah down), SQUARE (chop) */
 #define PD_WUB_SCALES 2
+#define PD_WUB_VOICES 3                      /* WOBBLE; RIDDIM (gated triplet pulse, crushed); GROWL (FM + Reese, the vowel talks) */
 
 extern const PendelDSP PD_WUB;
 extern const char *const PD_WUB_PARAM_NAME[PD_WUB_PARAMS];
@@ -25,6 +26,7 @@ extern const int16_t PD_WUB_DEF[PD_WUB_PARAMS];
 extern const char *const PD_WUB_RATE_NAME[PD_WUB_RATES];
 extern const char *const PD_WUB_SHAPE_NAME[PD_WUB_SHAPES];
 extern const char *const PD_WUB_NOTE_NAME[12];
+extern const char *const PD_WUB_VOICE_NAME[PD_WUB_VOICES];
 
 void pd_wob_tempo(void *w, uint32_t bpm10);
 void pd_wob_run(void *w, int on);            /* on: from the riff's start */
@@ -36,6 +38,8 @@ int pd_wob_get_octave(const void *w);
 void pd_wob_level(void *w, int32_t v);
 int32_t pd_wob_get_level(const void *w);
 void pd_wob_hold_rate(void *w, int rate);    /* a rate (0 .. PD_WUB_RATES-1) while held; -1: let go */
+void pd_wob_voice(void *w, unsigned v);      /* the same controls, each voice its own idea of them */
+unsigned pd_wob_get_voice(const void *w);
 void pd_wob_hold_note(void *w, int on);      /* HOLD: the note now stays on, the wobble runs on (no restarts) */
 int pd_wob_holding(const void *w);
 int32_t pd_wob_get(const void *w, unsigned id);

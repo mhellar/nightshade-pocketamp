@@ -14,6 +14,10 @@ const char *const PD_WUB_RATE_NAME[PD_WUB_RATES] = { "1/1", "1/2", "1/4", "1/4T"
 const char *const PD_WUB_SHAPE_NAME[PD_WUB_SHAPES] = { "SINE", "SAW", "SQUARE" };
 const char *const PD_WUB_NOTE_NAME[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
 static const char *const SCALE_NAME[PD_WUB_SCALES] = { "MINOR", "PHRYGIAN" };
+const char *const PD_WUB_VOICE_NAME[PD_WUB_VOICES] = { "WOBBLE", "RIDDIM", "GROWL" };
+/* RIDDIM bounces in triplets: the riff's rates, as RIDDIM plays them */
+static const uint8_t RIDDIM_RATE[PD_WUB_RATES] = { 3, 3, 5, 3, 5, 5, 6, 6 };
+static const int16_t VOICE_GAIN[PD_WUB_VOICES] = { 32767, 17000, 26000 };   /* about level with each other */
 
 static const uint8_t RATE_U[PD_WUB_RATES] = { 96, 48, 24, 16, 12, 8, 6, 3 };   /* a cycle, in 1/24 beats */
 /* the riff's notes: semitones over the root, weighted (root most) */
@@ -31,6 +35,9 @@ typedef struct {
     volatile int32_t level;
     volatile int8_t hold;                    /* a held rate, -1: none */
     volatile uint8_t hold_note;              /* the note held on (the riff counts on underneath) */
+    volatile uint8_t voice;                  /* WOBBLE, RIDDIM, GROWL */
+    int32_t hv;                              /* RIDDIM's crush: the sample held, how many more */
+    uint8_t hc;
     volatile uint8_t want_run, want_new, want_mut;
     uint8_t new_seen, mut_seen;
     int8_t oct;
@@ -110,6 +117,17 @@ static uint32_t shape_at(const wob_t *w, uint32_t ph)
     }
 }
 
+/* the movement's value at a phase, as the voice has it: WOBBLE its SHAPE; RIDDIM a gate, open 5/8 of the cycle;
+ * GROWL a sine, from the closed vowel */
+static int32_t lfo_at(const wob_t *w, uint32_t ph)
+{
+    if (w->voice == 1)
+        return ph < 0xA0000000u ? 32767 : 0;
+    if (w->voice == 2)
+        return (32767 - pd_sine(ph + 0x40000000u)) >> 1;
+    return (int32_t)shape_at(w, ph);
+}
+
 static void do_step(wob_t *w)
 {
     unsigned s = w->step % PD_WUB_STEPS;
@@ -127,7 +145,7 @@ static void do_step(wob_t *w)
         w->gate = 1;
         w->cur_rate = w->rate[s];
         w->lph = 0;                                                         /* the wobble starts again */
-        w->lfo = (int32_t)shape_at(w, 0);
+        w->lfo = lfo_at(w, 0);
     } else if (w->kind[s] == K_REST)
         w->gate = 0;
     w->step = (uint8_t)((s + 1u) % PD_WUB_STEPS);
@@ -166,24 +184,46 @@ static void wob_process(void *st, const pd_sample *in, pd_sample *out, unsigned 
         if (!w->running)
             w->gate = 0;
     }
-    int32_t growl = w->p[PD_WUB_GROWL], vowel = w->p[PD_WUB_VOWEL], sub = w->p[PD_WUB_SUB];
+    const unsigned vc = w->voice < PD_WUB_VOICES ? w->voice : 0u;
+    int32_t growl = w->p[PD_WUB_GROWL], vowel = w->p[PD_WUB_VOWEL], sub = w->p[PD_WUB_SUB], depth = w->p[PD_WUB_DEPTH];
     int32_t reso = w->p[PD_WUB_RESO] * 27 >> 5;                             /* (short of a scream) */
     int32_t dg = 256 + (growl * 7 >> 7);                                    /* drive 1 .. 8x (Q8) */
+    if (vc == 1) {
+        reso = reso * 5 >> 3;
+        dg = 256 + (growl * 11 >> 7);                                       /* RIDDIM: 1 .. 12x */
+        vowel = 0;
+    } else if (vc == 2) {
+        reso >>= 1;
+        vowel = vowel > 26000 ? vowel : 26000;                              /* GROWL: the vowel is the sound */
+    }
+    int32_t hold = 1 + (growl * 5 >> 15), q = 1 << (growl * 9 >> 15);       /* RIDDIM's crush: 1..6 held, 0..9 bits off */
     uint32_t beat = sixteenth(w) * 4u;
     for (unsigned base = 0; base < frames; base += CHUNK) {
         unsigned n = frames - base < CHUNK ? frames - base : CHUNK;
         pd_sample raw[CHUNK], lo[CHUNK], b1[CHUNK], b2[CHUNK];
         int32_t sb[CHUNK], ev[CHUNK];
-        /* the wobble, this chunk */
+        /* the movement, this chunk */
         int r = w->hold >= 0 ? w->hold : choice(w->p[PD_WUB_RATE], PD_WUB_RATES + 1) ? (int)choice(w->p[PD_WUB_RATE], PD_WUB_RATES + 1) - 1 : w->cur_rate;
+        if (vc == 1 && w->hold < 0 && !choice(w->p[PD_WUB_RATE], PD_WUB_RATES + 1))
+            r = RIDDIM_RATE[r];
         uint32_t period = beat * RATE_U[r] / 24u;
         uint32_t linc = 0xFFFFFFFFu / (period ? period : 1u);
-        int32_t v = (int32_t)shape_at(w, w->lph);
-        w->lfo += (v - w->lfo) >> (choice(w->p[PD_WUB_SHAPE], PD_WUB_SHAPES) == 2 ? 2 : 1);
-        int32_t lf = w->lfo;
-        pd_ladder_set(&w->lp, pd_clamp(w->p[PD_WUB_CUTOFF] + ((w->p[PD_WUB_DEPTH] * lf >> 15) * 3 >> 2), 0, PD_PARAM_MAX), reso);
-        pd_svf_set(&w->f1, 12845 + ((17192 - 12845) * lf >> 15), 27000);      /* the vowel: U .. A */
-        pd_svf_set(&w->f2, 17897 + ((19614 - 17897) * lf >> 15), 27000);
+        int32_t v = lfo_at(w, w->lph);
+        w->lfo += (v - w->lfo) >> (vc == 0 && choice(w->p[PD_WUB_SHAPE], PD_WUB_SHAPES) == 2 ? 2 : 1);
+        int32_t lf = w->lfo, cut;
+        if (vc == 0) {
+            cut = w->p[PD_WUB_CUTOFF] + ((depth * lf >> 15) * 3 >> 2);
+            pd_svf_set(&w->f1, 12845 + ((17192 - 12845) * lf >> 15), 27000);      /* the vowel: U .. A */
+            pd_svf_set(&w->f2, 17897 + ((19614 - 17897) * lf >> 15), 27000);
+        } else if (vc == 1) {
+            cut = w->p[PD_WUB_CUTOFF] + 9000;                               /* RIDDIM: open; the gate moves */
+        } else {
+            int32_t pos = 16384 + (((lf - 16384) * depth) >> 15);           /* GROWL: the vowel, U .. E, DEPTH wide */
+            cut = w->p[PD_WUB_CUTOFF] + 10000;
+            pd_svf_set(&w->f1, 12845 + ((17499 - 12845) * pos >> 15), 27500);
+            pd_svf_set(&w->f2, 17897 + ((21339 - 17897) * pos >> 15), 27500);
+        }
+        pd_ladder_set(&w->lp, pd_clamp(cut, 0, PD_PARAM_MAX), reso);
         /* the glide, this chunk */
         int32_t gl = w->p[PD_WUB_GLIDE];
         if (w->pitch != w->target) {
@@ -191,7 +231,15 @@ static void wob_process(void *st, const pd_sample *in, pd_sample *out, unsigned 
             w->pitch += d > stp ? stp : d < -stp ? -stp : d;
         }
         uint32_t inc = pd_pitch_inc(w->pitch), det = (inc >> 12) * (uint32_t)(w->p[PD_WUB_DETUNE] >> 9);
-        int32_t gidx = (growl * (16384 + (lf >> 1))) >> 14;
+        int32_t gidx;
+        uint32_t mr = inc * 2u;                                             /* the growl's modulator: 2:1 */
+        if (vc == 2) {
+            det *= 3u;                                                      /* GROWL: a Reese under it */
+            mr = inc;                                                       /* 1:1, a harder growl */
+            gidx = ((growl + 6000) * (12288 + (lf >> 1))) >> 14;
+            gidx = gidx > 60000 ? 60000 : gidx;
+        } else
+            gidx = vc == 1 ? growl >> 2 : (growl * (16384 + (lf >> 1))) >> 14;
         for (unsigned i = 0; i < n; i++) {
             if (w->running) {
                 if (!w->left)
@@ -199,16 +247,23 @@ static void wob_process(void *st, const pd_sample *in, pd_sample *out, unsigned 
                 w->left--;
             }
             int32_t s1 = (int32_t)(w->ph1 >> 16) - 32768, s2 = (int32_t)(w->ph2 >> 16) - 32768;
-            int32_t sq = w->ph3 < 0x80000000u ? 22000 : -22000;
             int32_t m = pd_sine(w->mph);
             int32_t g = pd_sine(w->cph);
+            if (vc == 1) {
+                int32_t sq = w->ph3 < 0x70000000u ? 22000 : -22000;        /* a narrow pulse */
+                raw[i] = (sq * 9 >> 4) + (s1 * 5 >> 5) + ((g * growl >> 15) >> 3);
+            } else if (vc == 2)
+                raw[i] = (g * 9 >> 4) + ((s1 + s2) * 3 >> 5);
+            else {
+                int32_t sq = w->ph3 < 0x80000000u ? 22000 : -22000;
+                raw[i] = ((s1 + s2) * 5 >> 5) + (sq >> 3) + ((g * growl >> 15) * 3 >> 4);   /* about half scale */
+            }
             w->ph1 += inc + det;
             w->ph2 += inc - det;
             w->ph3 += inc;
-            w->mph += inc * 2u;
+            w->mph += mr;
             w->cph += inc + (uint32_t)(m * gidx);
             w->sph += inc >> 1;
-            raw[i] = ((s1 + s2) * 5 >> 5) + (sq >> 3) + ((g * growl >> 15) * 3 >> 4);   /* about half scale */
             sb[i] = pd_sine(w->sph);
             if (w->gate)
                 w->env += (32767 - w->env) >> 5;
@@ -218,14 +273,28 @@ static void wob_process(void *st, const pd_sample *in, pd_sample *out, unsigned 
         }
         w->lph += linc * n;
         pd_ladder_process(&w->lp, raw, lo, n);
-        pd_svf_process(&w->f1, raw, b1, n);
-        pd_svf_process(&w->f2, raw, b2, n);
+        if (vc != 1) {
+            pd_svf_process(&w->f1, raw, b1, n);
+            pd_svf_process(&w->f2, raw, b2, n);
+        }
+        int32_t ga = 32767 - ((depth * (32767 - lf)) >> 15);                /* RIDDIM's gate, DEPTH deep */
         for (unsigned i = 0; i < n; i++) {
-            int32_t f = pd_clamp((b1[i] + (b2[i] * 3 >> 2)) * 5 >> 3, -32767, 32767);
-            int32_t l = pd_clamp(lo[i], -32767, 32767);
-            int32_t y = l + (((f - l) * vowel) >> 15);
-            y = sclip(y * dg >> 8);
-            y = (y * 20316 >> 15) + ((sb[i] * sub >> 15) * 15 >> 5);       /* 0.62 the wobble, up to 0.47 the sub */
+            int32_t l = pd_clamp(lo[i], -32767, 32767), y;
+            if (vc == 1) {
+                y = sclip(l * dg >> 8);
+                if (!w->hc) {                                               /* the crush */
+                    w->hv = q > 1 ? y / q * q : y;
+                    w->hc = (uint8_t)hold;
+                }
+                w->hc--;
+                y = (w->hv * ga) >> 15;
+            } else {
+                int32_t f = pd_clamp((b1[i] + (b2[i] * 3 >> 2)) * 5 >> 3, -32767, 32767);
+                y = l + (((f - l) * vowel) >> 15);
+                y = sclip(y * dg >> 8);
+            }
+            y = (y * VOICE_GAIN[vc]) >> 15;
+            y = (y * 20316 >> 15) + ((sb[i] * sub >> 15) * 15 >> 5);       /* 0.62 the bass, up to 0.47 the sub */
             y = (y * ev[i]) >> 15;
             y = (y * w->level) >> 15;
             if (in)
@@ -343,3 +412,5 @@ void pd_wob_value_text(unsigned id, int32_t v, char *o)
 
 void pd_wob_hold_note(void *w, int on) { ((wob_t *)w)->hold_note = (uint8_t)(on != 0); }
 int pd_wob_holding(const void *w) { return ((const wob_t *)w)->hold_note; }
+void pd_wob_voice(void *w, unsigned v) { ((wob_t *)w)->voice = (uint8_t)(v < PD_WUB_VOICES ? v : 0u); }
+unsigned pd_wob_get_voice(const void *w) { return ((const wob_t *)w)->voice; }

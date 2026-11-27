@@ -142,6 +142,26 @@ int main(int argc, char **argv)
     run(w, 1, NULL, NULL, &pk, NULL);
     CHECK(pd_wob_get_octave(w) == -2, "octave %d", pd_wob_get_octave(w));
 
+    /* each voice: sound, its level beside WOBBLE's, every parameter at both ends */
+    for (unsigned vc = 0; vc < PD_WUB_VOICES; vc++) {
+        PD_WUB.init(w, NULL, FS);
+        pd_wob_voice(w, vc);
+        pd_wob_run(w, 1);
+        run(w, 8, NULL, NULL, &pk, &rms);
+        printf("voice %-6s: peak %d rms %.0f\n", PD_WUB_VOICE_NAME[vc], pk, rms);
+        CHECK(pk > 8000 && pk <= 32767 && rms > 2000, "voice %s peak %d rms %.0f", PD_WUB_VOICE_NAME[vc], pk, rms);
+        for (unsigned id = 0; id < PD_WUB_PARAMS; id++)
+            for (int e = 0; e < 2; e++) {
+                PD_WUB.set_param(w, id, e ? PD_PARAM_MAX : 0);
+                run(w, 0.5, NULL, NULL, &pk, NULL);
+                CHECK(pk <= 32767, "%s %s=%d", PD_WUB_VOICE_NAME[vc], PD_WUB_PARAM_NAME[id], e);
+                PD_WUB.set_param(w, id, PD_WUB_DEF[id]);
+            }
+        for (unsigned id = 0; id < PD_WUB_PARAMS; id++) PD_WUB.set_param(w, id, PD_PARAM_MAX);
+        run(w, 2, NULL, NULL, &pk, &rms);
+        CHECK(pk <= 32767 && rms > 500, "%s all up %d %.0f", PD_WUB_VOICE_NAME[vc], pk, rms);
+    }
+
     /* the text */
     char t[16];
     pd_wob_value_text(PD_WUB_RATE, 0, t);
@@ -177,6 +197,12 @@ int main(int argc, char **argv)
             pd_wob_new(w);                                           /* a new riff, low */
             pd_wob_octave(w, -1);
             set(w, PD_WUB_RESO, 0.75);
+            run(w, 13.7, NULL, NULL, NULL, NULL);
+            set(w, PD_WUB_RESO, 0.45);
+            pd_wob_octave(w, 1);
+            pd_wob_voice(w, 1);                                      /* RIDDIM */
+            run(w, 13.7, NULL, NULL, NULL, NULL);
+            pd_wob_voice(w, 2);                                      /* GROWL */
             run(w, 13.7, NULL, NULL, NULL, NULL);
             pd_wob_run(w, 0);
             run(w, 1, NULL, NULL, NULL, NULL);
