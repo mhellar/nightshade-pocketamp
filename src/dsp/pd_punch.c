@@ -703,7 +703,7 @@ static void space(punch_t *p, pd_sample *x, pd_sample *L, pd_sample *R, unsigned
             }
     }
     int pitch = on[PD_P_PITCH] ? (ps[PD_P_PITCH] * 25) >> 15 : 12;
-    int32_t echo_d = (int32_t)xmap(ps[PD_P_ECHO], 2647u, 14846) << 8;        /* 60 .. 740 ms */
+    int32_t echo_d = (bus_on || p->btail > TAIL_MIN) ? (int32_t)xmap(ps[PD_P_ECHO], 2647u, 14846) << 8 : 0;   /* 60 .. 740 ms */
     int32_t pp_fb = 6554 + ((23593 * ps[PD_P_PINGPONG]) >> 15);              /* 0.2 .. 0.92 */
     int32_t dub_fb = 16384 + ((18022 * ps[PD_P_DUB]) >> 15);                 /* 0.5 .. 1.05 */
     if (!on[PD_P_DUB]) dub_fb = 16384;              /* let go: the loop under 1 (0.5 x 1.6 x the band 0.8), it fades */
@@ -715,7 +715,8 @@ static void space(punch_t *p, pd_sample *x, pd_sample *L, pd_sample *R, unsigned
     int32_t rfb = 22938 + ((9175 * size) >> 15);                             /* 0.7 .. 0.98 */
     int32_t rdamp = 16384 - ((6554 * size) >> 15);                           /* the damping's pole */
     int32_t shim_fb = 9830 + ((14746 * ps[PD_P_SHIMMER]) >> 15);
-    uint32_t ph_inc = xmap(ps[PD_P_PHASER], 4868u, 25895), pan_inc = xmap(ps[PD_P_AUTOPAN], 19470u, 24195);
+    uint32_t ph_inc = on[PD_P_PHASER] ? xmap(ps[PD_P_PHASER], 4868u, 25895) : 0u;
+    uint32_t pan_inc = on[PD_P_AUTOPAN] ? xmap(ps[PD_P_AUTOPAN], 19470u, 24195) : 0u;
     int32_t chdep = 80 + ((520 * ps[PD_P_CHORUS]) >> 15), flfb = (30147 * ps[PD_P_FLANGER]) >> 15;
     int32_t wide = (19661 * ps[PD_P_WIDE]) >> 15, submix = ps[PD_P_SUB];
     int32_t btail = 0, rtail = 0;

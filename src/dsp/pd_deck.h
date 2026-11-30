@@ -33,7 +33,16 @@ enum { PD_DK_OFF,      /* the loop plays, the deck is silent and its needle foll
        PD_DK_FRZ,      /* a sliver of the record looped */
        PD_DK_MOTOR,    /* FREE: the motor pulls the record to speed; at speed the loop takes over from there */
        PD_DK_WAIT,     /* GRID: silent until the bar comes round, then the loop drops in */
+       PD_DK_GRAIN,    /* dual-grain overlapping granular cloud (scrubbable with HAND, pitched with PITCH) */
+       PD_DK_REV,      /* backwards tape playback, grid-locked on release */
+       PD_DK_HALF,     /* half-time chopped & screwed playback */
+       PD_DK_CHOP,     /* tempo-synced beat-mash / glitch slicer (jumps slices, occasional reverse/flip) */
+       PD_DK_RISER,    /* accelerating pitch-climbing beat-repeat buildup */
        PD_DK_MODES };
+
+/* live performance loop FX modes (beyond scratch & freeze) */
+enum { PD_LFX_FREEZE, PD_LFX_GRAIN, PD_LFX_REV, PD_LFX_HALF, PD_LFX_CHOP, PD_LFX_RISER, PD_LFX_COUNT };
+extern const char *const PD_LFX_NAME[PD_LFX_COUNT];
 
 extern const PendelDSP PD_DECK;
 
@@ -49,6 +58,7 @@ unsigned pd_deck_get_technique(const void *deck);
 void pd_deck_backspin(void *deck);
 void pd_deck_brake(void *deck);                          /* again while braking or stopped: the power back on */
 void pd_deck_freeze(void *deck, int on);
+void pd_deck_loopfx(void *deck, unsigned lfx, int on);   /* hold any PD_LFX_* mode */
 void pd_deck_cut(void *deck, int on);                    /* the transformer: the fader shut every other 32nd */
 void pd_deck_hamster(void *deck, int on);                /* the fader's clicks reversed */
 

@@ -314,30 +314,38 @@ static void grab_start(looper_t *l)
 /* some of the copy; done: the loop plays from where it would be now */
 static void grab_copy(looper_t *l, uint32_t k)
 {
-    while (k-- && l->gi < l->gn) {
-        uint32_t i = l->gi;
-        int32_t y = adpcm_step(&l->gdec, get_code(l, l->gsrc));
-        if (++l->gsrc == l->rend)
-            l->gsrc = l->rbeg;
-        if (i % PD_LOOPER_BLOCK == 0) {
-            l->bpred[i / PD_LOOPER_BLOCK] = (int16_t)l->genc.pred;
-            l->bidx[i / PD_LOOPER_BLOCK] = (uint8_t)l->genc.idx;
+    uint32_t i = l->gi, gn = l->gn, gsrc = l->gsrc, rbeg = l->rbeg, rend = l->rend, peak = l->peak;
+    pd_adpcm gdec = l->gdec, genc = l->genc;
+    uint8_t *codes = l->codes;
+    while (k-- && i < gn) {
+        int32_t y = adpcm_step(&gdec, (codes[gsrc >> 1] >> ((gsrc & 1u) << 2)) & 15u);
+        if (++gsrc == rend)
+            gsrc = rbeg;
+        if ((i & (PD_LOOPER_BLOCK - 1u)) == 0) {
+            uint32_t blk = i / PD_LOOPER_BLOCK;
+            l->bpred[blk] = (int16_t)genc.pred;
+            l->bidx[blk] = (uint8_t)genc.idx;
         }
-        unsigned c = adpcm_code(&l->genc, pd_sat16(y));
+        unsigned c = adpcm_code(&genc, pd_sat16(y));
         put_code(l, i, c);
-        y = adpcm_step(&l->genc, c);
+        y = adpcm_step(&genc, c);
         uint32_t v = (uint32_t)(y < 0 ? -y : y) >> 6;
-        if (v > l->peak)
-            l->peak = v;
-        if ((i + 1u) % PD_LOOPER_BLOCK == 0 || i + 1u == l->gn) {
-            l->peaks[i / PD_LOOPER_BLOCK] = (uint8_t)(l->peak > 255u ? 255u : l->peak);
-            l->peak = 0;
+        if (v > peak)
+            peak = v;
+        i++;
+        if ((i & (PD_LOOPER_BLOCK - 1u)) == 0 || i == gn) {
+            l->peaks[(i - 1u) / PD_LOOPER_BLOCK] = (uint8_t)(peak > 255u ? 255u : peak);
+            peak = 0;
         }
-        l->gi = i + 1u;
     }
-    if (l->gi < l->gn)
+    l->gi = i;
+    l->gsrc = gsrc;
+    l->peak = peak;
+    l->gdec = gdec;
+    l->genc = genc;
+    if (i < gn)
         return;
-    l->len = l->gn;
+    l->len = gn;
     l->state = PD_LOOP_PLAY;
     l->gstate = 0;
     l->gain = 0;

@@ -95,6 +95,12 @@ def main():
                 time.sleep(0.5)
                 continue
             a_out = next((n for n in outs if is_amp(n)), None)
+            if a_out is None and amp["name"] is not None:   # a list that misses it once (USB audio running): 3 in a row
+                amp["miss"] = amp.get("miss", 0) + 1
+                if amp["miss"] < 3:
+                    time.sleep(1)
+                    continue
+            amp["miss"] = 0
             if a_out != amp["name"]:
                 for k in ("out", "in"):
                     if amp[k] is not None:

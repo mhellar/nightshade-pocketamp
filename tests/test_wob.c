@@ -162,12 +162,42 @@ int main(int argc, char **argv)
         CHECK(pk <= 32767 && rms > 500, "%s all up %d %.0f", PD_WUB_VOICE_NAME[vc], pk, rms);
     }
 
+    /* all 6 LFO shapes + all 5 modulation modes + WARP + DIVE: sound, no overflow */
+    for (unsigned sh = 0; sh < PD_WUB_SHAPES; sh++) {
+        PD_WUB.init(w, NULL, FS);
+        PD_WUB.set_param(w, PD_WUB_SHAPE, (int32_t)(((2 * sh + 1) * 32768) / (2 * PD_WUB_SHAPES)));
+        pd_wob_run(w, 1);
+        run(w, 1.0, NULL, NULL, &pk, &rms);
+        CHECK(pk <= 32767 && rms > 1000, "shape %s: pk %d rms %.0f", PD_WUB_SHAPE_NAME[sh], pk, rms);
+    }
+    for (unsigned md = 0; md < PD_WUB_MODS; md++) {
+        PD_WUB.init(w, NULL, FS);
+        PD_WUB.set_param(w, PD_WUB_MOD, (int32_t)(((2 * md + 1) * 32768) / (2 * PD_WUB_MODS)));
+        set(w, PD_WUB_WARP, 0.8);
+        pd_wob_run(w, 1);
+        run(w, 1.5, NULL, NULL, &pk, &rms);
+        printf("mod %-7s : peak %d rms %.0f\n", PD_WUB_MOD_NAME[md], pk, rms);
+        CHECK(pk <= 32767 && rms > 1000, "mod %s: pk %d rms %.0f", PD_WUB_MOD_NAME[md], pk, rms);
+    }
+    PD_WUB.init(w, NULL, FS);
+    pd_wob_run(w, 1);
+    pd_wob_dive(w, 1);
+    run(w, 0.8, NULL, NULL, &pk, &rms);
+    CHECK(pk <= 32767 && rms > 1000 && pd_wob_diving(w), "dive: pk %d rms %.0f", pk, rms);
+    pd_wob_dive(w, 0);
+    run(w, 0.5, NULL, NULL, &pk, &rms);
+    CHECK(pk <= 32767 && rms > 1000 && !pd_wob_diving(w), "dive release: pk %d rms %.0f", pk, rms);
+
     /* the text */
     char t[16];
     pd_wob_value_text(PD_WUB_RATE, 0, t);
     CHECK(!strcmp(t, "AUTO"), "%s", t);
     pd_wob_value_text(PD_WUB_RATE, PD_PARAM_MAX, t);
     CHECK(!strcmp(t, "1/32"), "%s", t);
+    pd_wob_value_text(PD_WUB_MOD, PD_PARAM_MAX, t);
+    CHECK(!strcmp(t, "CHAOS"), "%s", t);
+    pd_wob_value_text(PD_WUB_SHAPE, PD_PARAM_MAX, t);
+    CHECK(!strcmp(t, "BOUNCE"), "%s", t);
 
     /* the tour */
     if (argc > 1) {

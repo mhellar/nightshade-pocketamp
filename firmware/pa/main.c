@@ -15,6 +15,18 @@
  * timer interrupt watches it): UBOOT can always put an image back. */
 #include <stdint.h>
 #define FELUCCA_CDC 1
+/* PENDEL_UAC=1 (test build, PENDEL_CFLAGS=-DPENDEL_UAC=1): USB audio both ways. The computer's audio (Bitwig,
+ * 44.1 kHz) comes in as the Pocket AMP's input, summed to mono into what the jack gives, so the looper, the deck
+ * and the effects take it; the output goes back to the computer for recording (before the volume pot). */
+#ifndef PENDEL_UAC
+#define PENDEL_UAC 0
+#endif
+#if PENDEL_UAC
+#define FELUCCA_UAC 1
+#define FELUCCA_UAC_OUT 1
+#define FELUCCA_UAC_48K 0             /* one rate: 44.1 both ways */
+#define HALF_FRAMES 64u               /* (the audio's, below: usb.c sizes its rings by it) */
+#endif
 #define FELUCCA_OTA 1                 /* the update entry (ota.c); it writes only its staging area */
 #ifndef PENDEL_PKG
 #define PENDEL_PKG 900                /* the package identity's number: a release is 9XY (X.Y), as Felucca's FM-1_9XY */
@@ -102,11 +114,16 @@ static volatile uint16_t enc_log[ENC_LOG];
 static volatile uint32_t enc_log_n, isr_gap_max;
 
 /* ---- audio ---- */
+#ifndef HALF_FRAMES
 #define HALF_FRAMES 64u
+#endif
 #define HALF_WORDS (HALF_FRAMES * 2u)
 static int32_t abuf_out[2u * HALF_WORDS] __attribute__((aligned(4)));
 static int32_t abuf_in[2u * HALF_WORDS] __attribute__((aligned(4)));
 static int16_t in16[HALF_FRAMES], out16[2u * HALF_FRAMES];
+#if PENDEL_UAC
+static int32_t usb_in[2u * HALF_FRAMES], usb_tap[2u * HALF_FRAMES];
+#endif
 static volatile uint32_t a_halves, a_us_max, a_us_last;
 static volatile int32_t vol_q15;      /* the volume pot, 0..32767 */
 static uint32_t f_us_last, f_us_max, f_count, midi_count;
@@ -128,9 +145,24 @@ void fm1_alnk0_irq(void)
         int32_t v = vol_q15;
         for (i = 0; i < HALF_FRAMES; i++)
             in16[i] = (int16_t)(((int32_t)((uint32_t)in[2u * i] << 8) >> 8) >> 8);
+#if PENDEL_UAC
+        uac_render_start();
+        for (i = 0; i < 2u * HALF_FRAMES; i++)
+            usb_in[i] = 0;
+        uac_play(usb_in, HALF_FRAMES, 16);            /* the computer's audio, Q15 */
+        for (i = 0; i < HALF_FRAMES; i++) {
+            int32_t x = in16[i] + ((usb_in[2u * i] + usb_in[2u * i + 1u]) >> 1);
+            in16[i] = (int16_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x);
+        }
+#endif
         app_audio(in16, out16, HALF_FRAMES);
         for (i = 0; i < 2u * HALF_FRAMES; i++)
             o[i] = ((out16[i] * v) >> 15) << 7;
+#if PENDEL_UAC
+        for (i = 0; i < 2u * HALF_FRAMES; i++)
+            usb_tap[i] = (int32_t)out16[i] << 8;       /* 24-bit, as uac_tap takes it */
+        uac_tap(usb_tap, HALF_FRAMES);
+#endif
         pa_audio_ack_out();
         a_halves++;
         us = (fm1_ticks() - t0) / FM1_TICKS_PER_US;

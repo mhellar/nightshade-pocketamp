@@ -23,6 +23,7 @@
 #include "pd_punch.h"
 #include "pd_rack.h"
 #include "pd_tuner.h"
+#include "pd_wob.h"
 #include "ui_icons.h"
 
 #ifndef APP_POOL
@@ -901,11 +902,13 @@ void app_power(int32_t level, int usb) { mdl.batt = (uint8_t)(usb ? 4 : level < 
 
 /* --------------------------------------------------------------- MIDI --- */
 
-/* the deck from MIDI (an MPC's pads, any channel): notes 48 + t hold technique t (PD_TECH_*: BABY .. COMBO),
- * 36 holds the one chosen, 37 BACKSPIN, 38 BRAKE (again: power on), 39 FREEZE held, 40 CUT held, 41 HAMSTER on/off,
- * 42 DROP GRID/FREE; CC 20 the jog (relative: 65.. forward, ..63 back), CC 21 REACH, 22 PITCH, 23 TORQUE, 24 LEVEL */
+/* the deck from MIDI (an MPC's pads / Bitwig): notes 48 + t hold technique t (PD_TECH_*: BABY .. COMBO),
+ * 35 WOB DIVE held, 36 holds the one chosen, 37 BACKSPIN, 38 BRAKE (again: power on), 39 FREEZE held, 40 CUT held,
+ * 41 HAMSTER on/off, 42 DROP GRID/FREE, 43..47 GRAIN/REVERSE/HALF/CHOP/RISER held;
+ * CC 20 jog (rel 64), 21 REACH, 22 PITCH, 23 TORQUE, 24 LEVEL, 25 WOB WARP, 26 WOB MOD, 27 WOB SHAPE */
 static uint32_t midi_scr;                        /* a bit per note holding the technique */
 static uint8_t midi_ham, midi_drop;
+static pd_node wob;                              /* WOB bass (dsp NULL: none), declared here for MIDI */
 
 static void deck_midi(uint8_t st, uint8_t d1, uint8_t d2)
 {
@@ -918,12 +921,17 @@ static void deck_midi(uint8_t st, uint8_t d1, uint8_t d2)
         else if (d1 >= 21 && d1 <= 24) {
             static const uint8_t P[4] = { PD_DECK_REACH, PD_DECK_PITCH, PD_DECK_TORQUE, PD_DECK_LEVEL };
             eng.deck.dsp->set_param(dk, P[d1 - 21], (int32_t)d2 * PD_PARAM_MAX / 127);
+        } else if (wob.dsp && d1 >= 25 && d1 <= 27) {
+            static const uint8_t WP[3] = { PD_WUB_WARP, PD_WUB_MOD, PD_WUB_SHAPE };
+            wob.dsp->set_param(wob.state, WP[d1 - 25], (int32_t)d2 * PD_PARAM_MAX / 127);
         }
         return;
     }
     if (!on && !off)
         return;
-    if (d1 == 36 || (d1 >= 48 && d1 < 48 + PD_TECHS)) {
+    if (d1 == 35 && wob.dsp)
+        pd_wob_dive(wob.state, on);
+    else if (d1 == 36 || (d1 >= 48 && d1 < 48 + PD_TECHS)) {
         uint32_t bit = d1 == 36 ? 1u : 1u << (d1 - 47);
         if (on && d1 >= 48)
             pd_deck_technique(dk, d1 - 48u);
@@ -935,6 +943,8 @@ static void deck_midi(uint8_t st, uint8_t d1, uint8_t d2)
         pd_deck_brake(dk);
     else if (d1 == 39)
         pd_deck_freeze(dk, on);
+    else if (d1 >= 43 && d1 <= 47)
+        pd_deck_loopfx(dk, (unsigned)(PD_LFX_GRAIN + (d1 - 43)), on);
     else if (d1 == 40)
         pd_deck_cut(dk, on);
     else if (on && d1 == 41)
@@ -1039,12 +1049,13 @@ static int punch_midi(uint8_t st, uint8_t d1, uint8_t d2)
  * and the transport: REC record / close / overdub, PLAY play (stopped) or out of overdub, STOP stop, CYCLE DROP
  * GRID / FREE, << >> held the hand turning the record back / forward, TRACK < > the technique, MARKER < > PUNCH's bank */
 #define NANO_CH 2u
-/* WOB, the wobble bass (strips 1..3), and GRAB (strips 6, 7): the last beat / 2 beats / bar / 2 bars of what
- * plays, off the looper's rolling half, snapped to WOB's bar line, made the loop for the deck */
-#include "pd_wob.h"
-static pd_node wob;                                        /* dsp NULL: none */
+/* WOB, the wobble bass (strips 1..3 + F5 WARP + MARKER <> SHAPE/MOD), and GRAB (strips 6, 7 + MARKER SET LOOP FX):
+ * the last beat / 2 beats / bar / 2 bars of what plays, off the looper's rolling half, snapped to WOB's bar line */
 static uint8_t grab_len = 2;
-static int8_t nano_hand_last = -1;                         /* fader 6, the hand, as fader 5 */
+static uint8_t nano_lfx = PD_LFX_FREEZE;                   /* selected LOOP FX held by S7 (FREEZE/GRAIN/REVERSE/HALF/CHOP/RISER) */
+static uint8_t nano_rate_held;                             /* bit 0: S2 (1/16), bit 1: M2 (1/8T); both together = WOB DIVE */
+static int8_t nano_hand_last = -1;                         /* fader 6, the hand (and grain cloud scrubber) */
+static int8_t nano_pitch_semi;                             /* fader 7: deck pitch -12..+12 st (for readout) */
 static const char *const GRAB_LEN_NAME[4] = { "1 BEAT", "2 BEATS", "1 BAR", "2 BARS" };
 static void wob_choice_set(unsigned id, int n, int c)
 {
@@ -1089,7 +1100,6 @@ static int grab_now(uint32_t *took)
 static uint8_t nano_jog;                              /* 1: << held, 2: >> held */
 static uint8_t slot_last[NSLOT];                      /* the type an EFX slot had before S turned it off */
 static uint8_t amp_last = PD_AMP_CLEAN;
-static int8_t nano_scrub_last = -1;                  /* fader 5 where it was */
 static uint32_t nano_held[2];                         /* a bit per button CC 32 .. 95, held now */
 
 static void nano_slot_type(unsigned i, int dir)       /* the next / previous effect that fits in the arena */
@@ -1130,7 +1140,12 @@ static void nano_readout(uint8_t d1, uint8_t d2)
                 case 32: toast3("WOB", pd_wob_running(b) ? "RUN" : "STOP", ""); break;
                 case 48: toast3("WOB", "NEW RIFF", ""); break;
                 case 64: toast3("BASS", PD_WUB_VOICE_NAME[pd_wob_get_voice(b) % PD_WUB_VOICES], ""); break;
-                case 33: case 49: toast3("WOB RATE", PD_WUB_RATE_NAME[pd_wob_rate_now(b) & 7], ""); break;
+                case 33: case 49:
+                    if (pd_wob_diving(b))
+                        toast3("WOB", "DIVE", "-12 ST");
+                    else
+                        toast3("WOB RATE", PD_WUB_RATE_NAME[pd_wob_rate_now(b) & 7], "");
+                    break;
                 case 65: toast3("HOLD NOTE", OFF_ON[pd_wob_holding(b) != 0], ""); break;
                 case 34: case 50: {
                     int o = pd_wob_get_octave(b);
@@ -1165,9 +1180,13 @@ static void nano_readout(uint8_t d1, uint8_t d2)
             if (grp == 16) {
                 put_s(put_u(v, pct(ui.loop_level)), "%");
                 toast3("TAPE LEVEL", v, "");
-            } else if (grp == 0)
-                toast3("SCRUB", "", "");
-            else if (grp == 32)
+            } else if (grp == 0) {
+                if (wob.dsp) {
+                    pd_wob_value_text(PD_WUB_WARP, pd_wob_get(wob.state, PD_WUB_WARP), v);
+                    toast3("WOB WARP", v, PD_WUB_MOD_NAME[wob_choice(PD_WUB_MOD, PD_WUB_MODS)]);
+                } else
+                    toast3("SCRUB", "", "");
+            } else if (grp == 32)
                 toast3("WEAR", OFF_ON[pd_looper_wearing(eng.looper.state) != 0], "");
             else if (grp == 48)
                 toast3("EVOLVE", OFF_ON[pd_looper_evolving(eng.looper.state) != 0], "");
@@ -1181,32 +1200,35 @@ static void nano_readout(uint8_t d1, uint8_t d2)
                 put_s(put_u(v, pct((int32_t)d2 * PD_PARAM_MAX / 127)), "%");
                 toast3("REACH", v, "");
             } else if (c == 6 && grp == 0) {
-                put_s(put_u(v, pct(ui.loop_level)), "%");
-                toast3("GRAB MIX", v, "");
+                char *p = v;
+                int s = nano_pitch_semi;
+                if (s > 0) *p++ = '+';
+                else if (s < 0) { *p++ = '-'; s = -s; }
+                put_s(put_u(p, (uint32_t)s), " ST");
+                toast3("DECK PITCH", v, "");
             } else if (c == 6 && grp == 16)
                 toast3("GRAB LENGTH", GRAB_LEN_NAME[grab_len & 3u], "");
             else if (c == 5 && grp == 32)
                 toast3("GRAB", pd_looper_grabbing(eng.looper.state) ? GRAB_LEN_NAME[grab_len & 3u] : "NOTHING YET", "");
+            else if (c == 6 && grp == 32)
+                toast3(PD_LFX_NAME[nano_lfx % PD_LFX_COUNT], deck_ready() ? "" : "GRAB FIRST", "");
             else
                 toast3(BT[c - 5][(grp - 32) / 16], deck_ready() ? "" : "GRAB FIRST", "");
         } else {
+            int pf = midi_punch_last >= 0 ? midi_punch_last : (int)ui.row[P_PUNCH];
             if (grp == 0) {
                 put_s(put_u(v, pct(ui.master)), "%");
                 toast3("VOLUME", v, "");
             } else if (!eng.punch.dsp)
                 toast3("NO PUNCH", "", "");
             else if (grp == 16) {
-                if (midi_punch_last < 0) {
-                    toast3("PLAY A PAD FIRST", "", "");
-                    return;
-                }
-                pd_punch_value_text((unsigned)midi_punch_last, pd_punch_get_amount(eng.punch.state, (unsigned)midi_punch_last), v);
-                toast3(PD_PUNCH_NAME[midi_punch_last], PD_PUNCH_KNOB[midi_punch_last], v);
+                pd_punch_value_text((unsigned)pf, pd_punch_get_amount(eng.punch.state, (unsigned)pf), v);
+                toast3(PD_PUNCH_NAME[pf], PD_PUNCH_KNOB[pf], v);
             } else if (grp == 32)
                 toast3(ui.page == P_PUNCH ? "PUNCH PAGE" : "HOME", "", "");
-            else if (grp == 48 && midi_punch_last >= 0)
-                toast3(PD_PUNCH_NAME[midi_punch_last],
-                       pd_punch_is_latched(eng.punch.state, (unsigned)midi_punch_last) ? "LATCHED" : "LET GO", "");
+            else if (grp == 48)
+                toast3(PD_PUNCH_NAME[pf],
+                       pd_punch_is_latched(eng.punch.state, (unsigned)pf) ? "LATCHED" : "LET GO", "");
             else if (grp == 64)
                 toast3("PUNCH", "ALL LET GO", "");
         }
@@ -1222,9 +1244,16 @@ static void nano_readout(uint8_t d1, uint8_t d2)
     case 46: toast3("DROP", OFF_ON[midi_drop & 1u], ""); break;
     case 43: case 44: toast3("JOG", d1 == 44 ? ">>" : "<<", ""); break;
     case 58: case 59: toast3("TECHNIQUE", PD_TECH_NAME[pd_deck_get_technique(dk)], ""); break;
+    case 60: toast3("LOOP FX", PD_LFX_NAME[nano_lfx % PD_LFX_COUNT], "HOLD S7"); break;
     case 61: case 62:
-        if (eng.punch.dsp)
+        if (ui.page == P_PUNCH && eng.punch.dsp)
             toast3("PADS", PD_PUNCH_BANK_NAME[ui.row[P_PUNCH] / PD_PUNCH_BANK], "");
+        else if (wob.dsp) {
+            if (d1 == 61)
+                toast3("WOB SHAPE", PD_WUB_SHAPE_NAME[wob_choice(PD_WUB_SHAPE, PD_WUB_SHAPES)], "");
+            else
+                toast3("WOB MOD", PD_WUB_MOD_NAME[wob_choice(PD_WUB_MOD, PD_WUB_MODS)], "");
+        }
         break;
     default: break;
     }
@@ -1263,8 +1292,12 @@ static int nano_midi_do(uint8_t st, uint8_t d1, uint8_t d2)
                     wob_growl(v);
                 else
                     wob.dsp->set_param(b, id, v);
-            } else if (d1 == 33 || d1 == 49)                              /* held: 1/16, 1/8T */
-                pd_wob_hold_rate(b, on ? (d1 == 33 ? 6 : 5) : -1);
+            } else if (d1 == 33 || d1 == 49) {                            /* held: 1/16, 1/8T; BOTH together = WOB DIVE */
+                uint8_t bit = d1 == 33 ? 1u : 2u;
+                nano_rate_held = on ? (uint8_t)(nano_rate_held | bit) : (uint8_t)(nano_rate_held & ~bit);
+                pd_wob_dive(b, nano_rate_held == 3u);
+                pd_wob_hold_rate(b, nano_rate_held == 1u ? 6 : nano_rate_held == 2u ? 5 : -1);
+            }
             else if (on) {
                 switch (d1) {
                 case 32: pd_wob_run(b, !pd_wob_running(b)); break;
@@ -1306,15 +1339,14 @@ static int nano_midi_do(uint8_t st, uint8_t d1, uint8_t d2)
                 m = grp == 48 ? m % (PD_AMP_MODELS - 1u) + 1u : (m + PD_AMP_MODELS - 3u) % (PD_AMP_MODELS - 1u) + 1u;
                 unit_set(u, PD_AMP_MODEL, (int32_t)m);
             }
-        } else if (c == 4) {                                              /* TAPE */
+        } else if (c == 4) {                                              /* TAPE + F5 WOB WARP */
             int ls = pd_looper_state(eng.looper.state);
             if (grp == 16) {
                 ui.loop_level = v;
                 eng.looper.dsp->set_param(eng.looper.state, PD_LOOP_LEVEL, v);
-            } else if (grp == 0) {                                        /* the hand: the fader's travel is the loop */
-                if (nano_scrub_last >= 0 && deck_ready())
-                    pd_deck_scrub(dk, ((int32_t)d2 - nano_scrub_last) * (int32_t)pd_looper_length(eng.looper.state) / 127);
-                nano_scrub_last = (int8_t)d2;
+            } else if (grp == 0) {                                        /* F5: WOB WARP (modulation intensity) */
+                if (wob.dsp)
+                    wob.dsp->set_param(wob.state, PD_WUB_WARP, v);
             } else if (on && grp == 32)
                 pd_looper_wear(eng.looper.state, !pd_looper_wearing(eng.looper.state));
             else if (on && grp == 48) {
@@ -1323,7 +1355,7 @@ static int nano_midi_do(uint8_t st, uint8_t d1, uint8_t d2)
             }
             else if (on && grp == 64 && (ls == PD_LOOP_STOP || ls == PD_LOOP_EMPTY))
                 pd_looper_clear(eng.looper.state);
-        } else if (c == 5) {                                              /* GRAB: the hand, REACH; GRAB SCRATCH BACKSPIN */
+        } else if (c == 5) {                                              /* GRAB: the hand (and grain scrub), REACH; GRAB SCRATCH BACKSPIN */
             if (grp == 0) {
                 if (nano_hand_last >= 0 && deck_ready())
                     pd_deck_scrub(dk, ((int32_t)d2 - nano_hand_last) * (int32_t)pd_looper_length(eng.looper.state) / 127);
@@ -1337,31 +1369,30 @@ static int nano_midi_do(uint8_t st, uint8_t d1, uint8_t d2)
                 pd_deck_scratch(dk, on && deck_ready());
             else if (on && grp == 64 && deck_ready())
                 pd_deck_backspin(dk);
-        } else if (c == 6) {                                              /* GRAB: MIX, LENGTH; FREEZE CUT BRAKE */
+        } else if (c == 6) {                                              /* LOOP FX: F7 DECK PITCH, K7 GRAB LENGTH; S7 LOOP FX, M7 CUT, R7 BRAKE */
             if (grp == 0) {
-                ui.loop_level = v;
-                eng.looper.dsp->set_param(eng.looper.state, PD_LOOP_LEVEL, v);
+                nano_pitch_semi = (int8_t)((v * 24 + 16384) / 32768 - 12);
+                eng.deck.dsp->set_param(dk, PD_DECK_PITCH, v);
             } else if (grp == 16)
                 grab_len = (uint8_t)(d2 * 4u / 128u);
             else if (grp == 32)
-                pd_deck_freeze(dk, on && deck_ready());
+                pd_deck_loopfx(dk, nano_lfx, on && deck_ready());
             else if (grp == 48)
                 pd_deck_cut(dk, on && deck_ready());
             else if (on && grp == 64 && deck_ready())
                 pd_deck_brake(dk);
         } else {                                                          /* MASTER, PUNCH */
+            int pf = midi_punch_last >= 0 ? midi_punch_last : (int)ui.row[P_PUNCH];
             if (grp == 0)
                 ui.master = eng.master = v;
             else if (!eng.punch.dsp)
                 ;
-            else if (grp == 16) {
-                if (midi_punch_last >= 0)
-                    pd_punch_amount(eng.punch.state, (unsigned)midi_punch_last, v);
-            } else if (on && grp == 32)
+            else if (grp == 16)
+                pd_punch_amount(eng.punch.state, (unsigned)pf, v);
+            else if (on && grp == 32)
                 go(ui.page == P_PUNCH ? P_HOME : P_PUNCH);
-            else if (on && grp == 48 && midi_punch_last >= 0)
-                pd_punch_latch(eng.punch.state, (unsigned)midi_punch_last,
-                               !pd_punch_is_latched(eng.punch.state, (unsigned)midi_punch_last));
+            else if (on && grp == 48)
+                pd_punch_latch(eng.punch.state, (unsigned)pf, !pd_punch_is_latched(eng.punch.state, (unsigned)pf));
             else if (on && grp == 64)
                 pd_punch_unlatch_all(eng.punch.state);
         }
@@ -1389,10 +1420,18 @@ static int nano_midi_do(uint8_t st, uint8_t d1, uint8_t d2)
         pd_deck_technique(dk, (unsigned)((t + PD_TECHS) % PD_TECHS));
         break;
     }
-    case 61: case 62:                                                     /* MARKER < > */
-        if (eng.punch.dsp && k.punch_fx < 0) {
+    case 60:                                                              /* MARKER SET: cycle LOOP FX (held by S7) */
+        nano_lfx = (uint8_t)((nano_lfx + 1u) % PD_LFX_COUNT);
+        break;
+    case 61: case 62:                                                     /* MARKER < >: PUNCH bank on PUNCH page; WOB SHAPE / MOD on HOME */
+        if (ui.page == P_PUNCH && eng.punch.dsp && k.punch_fx < 0) {
             unsigned b = (ui.row[P_PUNCH] / PD_PUNCH_BANK + (d1 == 62 ? 1u : PD_PUNCH_BANKS - 1u)) % PD_PUNCH_BANKS;
             ui.row[P_PUNCH] = (uint8_t)(b * PD_PUNCH_BANK + ui.row[P_PUNCH] % PD_PUNCH_BANK);
+        } else if (wob.dsp) {
+            if (d1 == 61)
+                wob_choice_set(PD_WUB_SHAPE, PD_WUB_SHAPES, (wob_choice(PD_WUB_SHAPE, PD_WUB_SHAPES) + 1) % PD_WUB_SHAPES);
+            else
+                wob_choice_set(PD_WUB_MOD, PD_WUB_MODS, (wob_choice(PD_WUB_MOD, PD_WUB_MODS) + 1) % PD_WUB_MODS);
         }
         break;
     }
@@ -1449,10 +1488,11 @@ static int nano_led(unsigned cc)
         return held;
     }
     if (c == 7 && eng.punch.dsp) {
+        int pf = midi_punch_last >= 0 ? midi_punch_last : (int)ui.row[P_PUNCH];
         if (grp == 32)
             return ui.page == P_PUNCH;
         if (grp == 48)
-            return midi_punch_last >= 0 && pd_punch_is_latched(eng.punch.state, (unsigned)midi_punch_last);
+            return pd_punch_is_latched(eng.punch.state, (unsigned)pf);
         for (unsigned f = 0; f < PD_PUNCH_FX; f++)                                      /* R: anything latched */
             if (pd_punch_is_latched(eng.punch.state, f))
                 return 1;
@@ -1597,7 +1637,7 @@ static void fill_loop(void)
     mdl.loop_pos = (uint16_t)frac16(pos, span);
     {   /* the deck: with the record in hand the tape moves under the head as the needle does */
         static const char *const MODE[PD_DK_MODES] = { "", "CUT", "HAND", "", "THROW", "SPIN", "BRAKE", "FREEZE",
-                                                       "MOTOR", "WAIT" };
+                                                       "MOTOR", "WAIT", "GRAIN", "REV", "HALF", "CHOP", "RISER" };
         pd_deck_info di;
         const char *w;
         unsigned i;
@@ -2109,6 +2149,9 @@ void app_init(uint32_t palette)
     }
     pd_looper_roll(eng.looper.state, 1);                 /* GRAB: the rolling half */
     grab_len = 2;
+    nano_lfx = PD_LFX_FREEZE;
+    nano_rate_held = 0;
+    nano_pitch_semi = 0;
     nano_hand_last = -1;
     k.punch_fx = -1;
     midi_punch_last = -1;

@@ -20,6 +20,12 @@ static const char *const DECK_NAMES[PD_DECK_PARAMS] = { "Deck Level", "Reach", "
 
 const char *const PD_TECH_NAME[PD_TECHS] = { "BABY", "DRAG", "STAB", "FORWARD", "BACKWARD", "CHIRP", "TRANSFORM",
     "TEAR", "FLARE", "2-CLICK", "ORBIT", "CRAB", "TWIDDLE", "TAZER", "SCRIBBLE", "HYDROPLANE", "LASER", "COMBO" };
+const char *const PD_LFX_NAME[PD_LFX_COUNT] = { "FREEZE", "GRAIN", "REVERSE", "HALF", "CHOP", "RISER" };
+/* Q15 reciprocals 32768 / (n + 1) for fast box anti-aliasing (zero per-sample divides) */
+static const uint16_t INV_BOX[26] = {
+    32768, 16384, 10923, 8192, 6554, 5461, 4681, 4096, 3641, 3277, 2979, 2731, 2521,
+    2341, 2185, 2048, 1928, 1820, 1725, 1638, 1560, 1489, 1425, 1365, 1311, 1260,
+};
 
 /* ------------------------------------------------------------------------------------------- the scores --- */
 /* The record's motion as key points (tick, where in the REACH 0..100, how it gets there: e = eased like a hand,
@@ -158,6 +164,12 @@ typedef struct {
     int32_t hand;                               /* Q12: how far the hand leads the needle */
     int32_t anchor;                             /* Q12: a technique's spot on the record */
     int32_t frz, frz_off;                       /* Q12: the freeze's start, the needle in it */
+    int32_t gr_c, gr_p0, gr_p1;                 /* GRAIN: cloud center and two overlapping grain playheads (Q12) */
+    uint32_t gr_ph, gr_len;                     /* GRAIN: phase (0..gr_len-1), grain length (samples) */
+    uint32_t ch_left, ch_len;                   /* CHOP: slice countdown and length (samples) */
+    int32_t ch_rate;                            /* CHOP: current slice rate (Q12) */
+    uint32_t rs_len, rs_off, rs_rep;            /* RISER: shrinking repeat length, sample offset, repeat counter */
+    int32_t rs_rate;                            /* RISER: climbing playback rate (Q12) */
     int32_t mot, brake_r;                       /* the motor's speed; the brake's speed in Q20 */
     uint32_t mode, sel, tech, phrase, pstep;
     uint32_t ph, phacc, pending, last16, bar_last;
@@ -171,10 +183,10 @@ typedef struct {
     /* the mailbox: the main loop writes these, the audio block takes them at its start (each one word) */
     volatile int32_t jog_total, scrub_total;
     volatile uint32_t spin_n, brake_n;
-    volatile uint8_t scr_req, frz_req, cut_req;
+    volatile uint8_t scr_req, frz_req, lfx_id, cut_req;
     int32_t jog_seen, scrub_seen;
     uint32_t spin_seen, brake_seen, pend_n;
-    uint8_t scr_on, frz_on, cut_on;
+    uint8_t scr_on, frz_on, lfx_cur, cut_on;
 } deck_t;
 
 static int32_t wrapq(int32_t p, int32_t L)
@@ -201,29 +213,43 @@ static uint32_t rnd(deck_t *d, uint32_t n)
     return (d->rng >> 8) % n;
 }
 
-/* sample i of the tape (i < len), from a decoded block */
-static int32_t rd(deck_t *d, const pd_loop_view *v, uint32_t i)
+/* decoded 256-sample block b from cache (decode on miss) */
+static const int16_t *rd_blk(deck_t *d, const pd_loop_view *v, int32_t b)
 {
-    const int32_t b = (int32_t)(i / PD_LOOPER_BLOCK);
     uint32_t s = d->last_slot;
     if (d->tag[s] != b) {
         for (s = 0; s < DK_SLOTS && d->tag[s] != b; s++)
             ;
         if (s == DK_SLOTS) {
             s = d->next_slot;
-            d->next_slot = (s + 1u) % DK_SLOTS;
+            d->next_slot = (s + 1u) & (DK_SLOTS - 1u);
             pd_adpcm a = { v->bpred[b], v->bidx[b] };
             const uint32_t n0 = (uint32_t)b * PD_LOOPER_BLOCK, n = v->len - n0 < PD_LOOPER_BLOCK ? v->len - n0 : PD_LOOPER_BLOCK;
+            int16_t *dst = d->cache[s];
             uint32_t j = 0;
             for (; j < n; j++)
-                d->cache[s][j] = (int16_t)pd_adpcm_step(&a, pd_adpcm_get(v->codes, n0 + j));
+                dst[j] = (int16_t)pd_adpcm_step(&a, pd_adpcm_get(v->codes, n0 + j));
             for (; j < PD_LOOPER_BLOCK; j++)
-                d->cache[s][j] = 0;
+                dst[j] = 0;
             d->tag[s] = b;
         }
         d->last_slot = s;
     }
-    return d->cache[s][i % PD_LOOPER_BLOCK];
+    return d->cache[s];
+}
+
+/* sample i of the tape (i < len), from a decoded block */
+static inline int32_t rd(deck_t *d, const pd_loop_view *v, uint32_t i)
+{
+    return rd_blk(d, v, (int32_t)(i >> 8))[i & (PD_LOOPER_BLOCK - 1u)];
+}
+
+/* linearly interpolated sample at Q12 position p (already wrapped in [0, len << DK_Q)) */
+static inline int32_t rd_lerp(deck_t *d, const pd_loop_view *v, int32_t p, uint32_t len)
+{
+    const uint32_t ip = (uint32_t)(p >> DK_Q);
+    const int32_t a = rd(d, v, ip), b = rd(d, v, ip + 1u < len ? ip + 1u : 0u);
+    return a + (((b - a) * (p & (DK_ONE - 1))) >> DK_Q);
 }
 
 static void flush(deck_t *d)
@@ -327,6 +353,11 @@ static void do_jog(deck_t *d, int32_t clicks)
 {
     if (!clicks || !d->len)
         return;
+    if (d->mode == PD_DK_GRAIN) {               /* jog shifts the grain cloud across the loop */
+        const int32_t L = (int32_t)(d->len << DK_Q);
+        d->gr_c = wrapq(d->gr_c + clicks * d->jog_gain * DK_ONE, L);
+        return;
+    }
     if (d->mode != PD_DK_HAND) {
         d->hand = 0;
         d->mode = PD_DK_HAND;
@@ -349,6 +380,11 @@ static void do_scrub(deck_t *d, int32_t samples)
 {
     if (!samples || !d->len)
         return;
+    if (d->mode == PD_DK_GRAIN) {               /* fader glides the grain cloud smoothly through the loop */
+        const int32_t L = (int32_t)(d->len << DK_Q);
+        d->gr_c = wrapq(d->gr_c + samples * DK_ONE, L);
+        return;
+    }
     if (d->mode != PD_DK_HAND) {
         d->hand = 0;
         d->mode = PD_DK_HAND;
@@ -405,16 +441,67 @@ static void do_brake(deck_t *d)
     d->pending = 0;
 }
 
-static void do_freeze(deck_t *d, int on)
+static int is_lfx_mode(uint32_t m)
+{
+    return m == PD_DK_FRZ || m == PD_DK_GRAIN || m == PD_DK_REV || m == PD_DK_HALF || m == PD_DK_CHOP || m == PD_DK_RISER;
+}
+
+static void do_loopfx(deck_t *d, unsigned lfx, int on)
 {
     if (on) {
         if (!d->len)
             return;
-        d->frz = d->pos;
-        d->frz_off = 0;
-        d->mode = PD_DK_FRZ;
+        const uint32_t beat = beat_of(d);
         d->pending = 0;
-    } else if (d->mode == PD_DK_FRZ) {
+        switch (lfx) {
+        case PD_LFX_GRAIN: {
+            uint32_t gl = 1600u + d->reach * 600u;
+            if (gl > d->len)
+                gl = d->len;
+            if (gl < 256u)
+                gl = 256u;
+            d->gr_len = gl & ~1u;
+            d->gr_ph = 0;
+            d->gr_c = d->gr_p0 = d->gr_p1 = d->pos;
+            d->mode = PD_DK_GRAIN;
+            break;
+        }
+        case PD_LFX_REV:
+            d->mode = PD_DK_REV;
+            break;
+        case PD_LFX_HALF:
+            d->mode = PD_DK_HALF;
+            break;
+        case PD_LFX_CHOP:
+            d->ch_len = beat >> (d->reach >= 4u ? 2u : 1u);
+            if (d->ch_len < 512u)
+                d->ch_len = 512u;
+            if (d->ch_len > d->len)
+                d->ch_len = d->len;
+            d->ch_left = 0;
+            d->ch_rate = d->motor;
+            d->mode = PD_DK_CHOP;
+            break;
+        case PD_LFX_RISER:
+            d->frz = d->pos;
+            d->frz_off = 0;
+            d->rs_len = beat >> 1;
+            if (d->rs_len < 512u)
+                d->rs_len = 512u;
+            if (d->rs_len > d->len)
+                d->rs_len = d->len;
+            d->rs_off = 0;
+            d->rs_rep = 0;
+            d->rs_rate = d->motor;
+            d->mode = PD_DK_RISER;
+            break;
+        default:                                /* PD_LFX_FREEZE */
+            d->frz = d->pos;
+            d->frz_off = 0;
+            d->mode = PD_DK_FRZ;
+            break;
+        }
+    } else if (is_lfx_mode(d->mode)) {
         d->rate = d->motor;
         let_go(d);
     }
@@ -434,7 +521,14 @@ void pd_deck_scrub(void *st, int32_t samples) { ((deck_t *)st)->scrub_total += s
 void pd_deck_scratch(void *st, int on) { ((deck_t *)st)->scr_req = (uint8_t)(on != 0); }
 void pd_deck_backspin(void *st) { ((deck_t *)st)->spin_n++; }
 void pd_deck_brake(void *st) { ((deck_t *)st)->brake_n++; }
-void pd_deck_freeze(void *st, int on) { ((deck_t *)st)->frz_req = (uint8_t)(on != 0); }
+void pd_deck_loopfx(void *st, unsigned lfx, int on)
+{
+    deck_t *d = st;
+    if (on)
+        d->lfx_id = (uint8_t)(lfx < PD_LFX_COUNT ? lfx : PD_LFX_FREEZE);
+    d->frz_req = (uint8_t)(on != 0);
+}
+void pd_deck_freeze(void *st, int on) { pd_deck_loopfx(st, PD_LFX_FREEZE, on); }
 void pd_deck_cut(void *st, int on) { ((deck_t *)st)->cut_req = (uint8_t)(on != 0); }
 
 /* the requests since the last block, in the order a player would make them */
@@ -449,9 +543,10 @@ static void take_mail(deck_t *d)
         d->scr_on = d->scr_req;
         do_scratch(d, d->scr_on);
     }
-    if (d->frz_req != d->frz_on) {
+    if (d->frz_req != d->frz_on || (d->frz_req && d->lfx_id != d->lfx_cur)) {
         d->frz_on = d->frz_req;
-        do_freeze(d, d->frz_on);
+        d->lfx_cur = d->lfx_id;
+        do_loopfx(d, d->lfx_cur, d->frz_on);
     }
     if (d->spin_n != d->spin_seen) {
         d->spin_seen = d->spin_n;
@@ -517,7 +612,8 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
             out[i] = in[i];
         return;
     }
-    if (d->looper && (pd_looper_state(d->looper) == PD_LOOP_OVERDUB || pd_looper_rewriting(d->looper)))
+    if (d->mode != PD_DK_OFF && d->looper
+        && (pd_looper_state(d->looper) == PD_LOOP_OVERDUB || pd_looper_rewriting(d->looper)))
         flush(d);                               /* the tape is being written under the needle */
     take_mail(d);
 
@@ -627,7 +723,20 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
         break;
     }
     case PD_DK_FRZ:
+    case PD_DK_GRAIN:
         d->rate = d->motor;
+        break;
+    case PD_DK_REV:
+        d->rate = -d->motor;
+        break;
+    case PD_DK_HALF:
+        d->rate = d->motor >> 1;
+        break;
+    case PD_DK_CHOP:
+        d->rate = d->ch_rate;
+        break;
+    case PD_DK_RISER:
+        d->rate = d->rs_rate;
         break;
     case PD_DK_MOTOR: {                         /* FREE: the motor winds the record up to speed, then the loop has it */
         const uint32_t ts = TORQUE_SH[d->torque & 3u];
@@ -657,6 +766,16 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
     d->gate = (uint8_t)gate;
     pd_looper_hold(d->looper, d->mode != PD_DK_OFF);
 
+    /* fast idle bypass: when off and settled, skip per-sample loop completely */
+    if (d->mode == PD_DK_OFF && !gate && d->fader == 0 && d->dcz == 0) {
+        d->pos = wrapq(d->pos + d->rate * (int32_t)frames, L);
+        d->angle += (uint32_t)d->rate * 13u * frames;
+        if (in != out)
+            for (unsigned i = 0; i < frames; i++)
+                out[i] = in[i];
+        return;
+    }
+
     {   /* TAME: flat up to 1.75x, then the faster the record goes the darker (to ~2 kHz at 8x) */
         const int32_t ar = d->rate < 0 ? -d->rate : d->rate, x = (ar > 64 * DK_ONE ? 64 * DK_ONE : ar) >> 4;   /* Q8 */
         int32_t k = x <= 448 ? 16384 : 16384 * 448 / x;
@@ -665,35 +784,90 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
         d->tame_k += (k - d->tame_k) >> 1;
     }
 
-    const int32_t ft = gate ? 32767 : 0, rate = d->rate, frz = d->mode == PD_DK_FRZ;
-    const int32_t fast = rate > DK_ONE || rate < -DK_ONE;
+    const int32_t ft = gate ? 32767 : 0, mode = (int32_t)d->mode;
+    int32_t rate = d->rate;
+    const int32_t fast = mode != PD_DK_GRAIN && (rate > DK_ONE || rate < -DK_ONE);
     int32_t pos = d->pos, fd = d->fader;
+    const uint32_t gr_h = mode == PD_DK_GRAIN ? (d->gr_len >> 1) : 1u;
+    const uint32_t gr_winc = mode == PD_DK_GRAIN ? (32767u / (gr_h ? gr_h : 1u)) : 0u;
     for (unsigned i = 0; i < frames; i++) {
         int32_t s = 0;
         fd += (ft - fd) >> DK_FADER_SH;
+        if (mode == PD_DK_CHOP && !d->ch_left) {
+            uint32_t sl = beat >> (d->reach >= 4u ? 2u : 1u);
+            if (sl < 512u)
+                sl = 512u;
+            if (sl > d->len)
+                sl = d->len;
+            d->ch_len = sl;
+            uint32_t ns = d->len / sl;
+            uint32_t pick = ns > 1u ? rnd(d, ns) : 0u;
+            pos = (int32_t)((pick * sl) << DK_Q);
+            uint32_t rv = rnd(d, 12u);
+            d->ch_rate = rv < 3u ? -d->motor : rv == 3u ? d->motor * 2 : rv == 4u ? (d->motor >> 1) : d->motor;
+            rate = d->ch_rate;
+            d->ch_left = sl;
+        }
         if (fd || ft) {
-            const uint32_t ip = (uint32_t)(pos >> DK_Q);
-            if (fast) {                         /* a box over the samples it passed: no aliasing whine */
-                int32_t n = (rate < 0 ? -rate : rate) >> DK_Q, acc = 0;
-                if (n > 24)
-                    n = 24;
-                for (int32_t k = 0; k <= n; k++) {
-                    int32_t j = rate > 0 ? (int32_t)ip - k : (int32_t)ip + k;
-                    if (j < 0)
-                        j += (int32_t)d->len;
-                    else if (j >= (int32_t)d->len)
-                        j -= (int32_t)d->len;
-                    acc += rd(d, &v, (uint32_t)j);
+            if (mode == PD_DK_GRAIN) {
+                /* dual overlapping triangle-windowed grains: w0 + w1 == 32767 (constant gain, click-free) */
+                const uint32_t p0 = d->gr_ph, p1 = p0 < gr_h ? p0 + gr_h : p0 - gr_h;
+                if (p0 == 0) {
+                    int32_t sp = (int32_t)rnd(d, d->gr_len) - (int32_t)gr_h;
+                    d->gr_p0 = wrapq(d->gr_c + sp * DK_ONE, L);
                 }
-                s = acc / (n + 1);
+                if (p1 == 0) {
+                    int32_t sp = (int32_t)rnd(d, d->gr_len) - (int32_t)gr_h;
+                    d->gr_p1 = wrapq(d->gr_c + sp * DK_ONE, L);
+                }
+                const int32_t w0 = (int32_t)((p0 < gr_h ? p0 : d->gr_len - 1u - p0) * gr_winc);
+                const int32_t w1 = 32767 - w0;
+                const int32_t s0 = rd_lerp(d, &v, d->gr_p0, d->len);
+                const int32_t s1 = rd_lerp(d, &v, d->gr_p1, d->len);
+                s = ((s0 * w0) + (s1 * w1)) >> 15;
             } else {
-                const int32_t a = rd(d, &v, ip), b = rd(d, &v, ip + 1u < d->len ? ip + 1u : 0u);
-                s = a + (((b - a) * (pos & (DK_ONE - 1))) >> DK_Q);
-            }
-            if (frz) {                          /* soft edges on the sliver */
-                const int32_t e1 = d->frz_off >> DK_Q, e2 = (int32_t)DK_FRZ_WIN - e1, e = e1 < e2 ? e1 : e2;
-                if (e < 160)
-                    s = s * (e < 0 ? 0 : e) / 160;
+                const uint32_t ip = (uint32_t)(pos >> DK_Q);
+                if (fast) {                     /* a box over the samples it passed: no aliasing whine */
+                    int32_t n = (rate < 0 ? -rate : rate) >> DK_Q, acc = 0;
+                    if (n > 24)
+                        n = 24;
+                    int32_t lo_j = rate > 0 ? (int32_t)ip - n : (int32_t)ip;
+                    int32_t hi_j = rate > 0 ? (int32_t)ip : (int32_t)ip + n;
+                    if (lo_j >= 0 && hi_j < (int32_t)d->len && (lo_j >> 8) == (hi_j >> 8)) {
+                        const int16_t *blk = rd_blk(d, &v, lo_j >> 8);
+                        int32_t a = lo_j & (PD_LOOPER_BLOCK - 1), b = hi_j & (PD_LOOPER_BLOCK - 1);
+                        for (int32_t k = a; k <= b; k++)
+                            acc += blk[k];
+                    } else {
+                        for (int32_t k = 0; k <= n; k++) {
+                            int32_t j = rate > 0 ? (int32_t)ip - k : (int32_t)ip + k;
+                            if (j < 0)
+                                j += (int32_t)d->len;
+                            else if (j >= (int32_t)d->len)
+                                j -= (int32_t)d->len;
+                            acc += rd(d, &v, (uint32_t)j);
+                        }
+                    }
+                    s = (acc * (int32_t)INV_BOX[n]) >> 15;
+                } else {
+                    const int32_t a = rd(d, &v, ip), b = rd(d, &v, ip + 1u < d->len ? ip + 1u : 0u);
+                    s = a + (((b - a) * (pos & (DK_ONE - 1))) >> DK_Q);
+                }
+                if (mode == PD_DK_FRZ) {        /* soft edges on the sliver (no divide: 32768/160 = 205) */
+                    const int32_t e1 = d->frz_off >> DK_Q, e2 = (int32_t)DK_FRZ_WIN - e1, e = e1 < e2 ? e1 : e2;
+                    if (e < 160)
+                        s = (s * (e < 0 ? 0 : e) * 205) >> 15;
+                } else if (mode == PD_DK_CHOP) {
+                    const uint32_t el = d->ch_len - d->ch_left;
+                    const uint32_t e = el < d->ch_left ? el : d->ch_left;
+                    if (e < 64u)
+                        s = (s * (int32_t)e) >> 6;
+                } else if (mode == PD_DK_RISER) {
+                    const uint32_t rem = d->rs_len - d->rs_off;
+                    const uint32_t e = d->rs_off < rem ? d->rs_off : rem;
+                    if (e < 48u)
+                        s = (s * (int32_t)e * 683) >> 15;
+                }
             }
             d->tame1 += ((s - d->tame1) * d->tame_k) >> 14;
             d->tame2 += ((d->tame1 - d->tame2) * d->tame_k) >> 14;
@@ -701,15 +875,45 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
         }
         d->dcz += s - (d->dcz >> 10);           /* a still record is silence, not a step (Q10: it settles to 0) */
         out[i] = in[i] + pd_mulq15(pd_clamp(s - (d->dcz >> 10), -32767, 32767), d->level);
-        if (frz) {
+        if (mode == PD_DK_FRZ) {
             d->frz_off += rate;
             if (d->frz_off >= (int32_t)(DK_FRZ_WIN << DK_Q))
                 d->frz_off -= (int32_t)(DK_FRZ_WIN << DK_Q);
             if (d->frz_off < 0)
                 d->frz_off += (int32_t)(DK_FRZ_WIN << DK_Q);
             pos = wrapq(d->frz + d->frz_off, L);
-        } else
+        } else if (mode == PD_DK_GRAIN) {
+            d->gr_p0 = wrapq(d->gr_p0 + rate, L);
+            d->gr_p1 = wrapq(d->gr_p1 + rate, L);
+            d->gr_c = wrapq(d->gr_c + (d->motor >> 2), L);   /* dreamy 1/4-speed drift across the loop */
+            if (++d->gr_ph >= d->gr_len)
+                d->gr_ph = 0;
+            pos = d->gr_c;
+        } else if (mode == PD_DK_RISER) {
+            d->frz_off += d->rs_rate;
+            if (++d->rs_off >= d->rs_len) {
+                d->rs_off = 0;
+                d->frz_off = 0;
+                d->rs_rep++;
+                uint32_t every = d->rs_len > 2400u ? 1u : d->rs_len > 700u ? 2u : 4u;
+                if (d->rs_rep >= every) {
+                    d->rs_rep = 0;
+                    if (d->rs_len > 200u)
+                        d->rs_len = (d->rs_len * 3u) >> 2;
+                    int32_t cap = d->motor * 3;
+                    int32_t step = d->rs_rate >> (5u - (d->reach >> 2));
+                    d->rs_rate += step > 0 ? step : 1;
+                    if (d->rs_rate > cap)
+                        d->rs_rate = cap;
+                    rate = d->rs_rate;
+                }
+            }
+            pos = wrapq(d->frz + d->frz_off, L);
+        } else {
+            if (mode == PD_DK_CHOP && d->ch_left)
+                d->ch_left--;
             pos = wrapq(pos + rate, L);
+        }
     }
     d->pos = pos;
     d->fader = fd;

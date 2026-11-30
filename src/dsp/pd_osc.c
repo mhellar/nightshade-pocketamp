@@ -122,21 +122,23 @@ int32_t pd_env_block(pd_env *e, unsigned frames)
 
 /* -------------------------------------------------------------- filter --- */
 
-/* n / d in Q30 for 0 <= n <= d < 2^31, by long division (the chip has no 64-bit divide); d = 0 gives 1.0 */
+/* n / d in Q30 for 0 <= n <= d < 2^31, in clz-sized hardware-divide steps (no 64-bit divide); d = 0 gives 1.0 */
 static int32_t div_q30(uint32_t n, uint32_t d)
 {
     if (!d || n >= d)
         return 1 << 30;
     uint32_t q = 0;
-    for (int b = 0; b < 30; b++) {
-        n <<= 1;
-        q <<= 1;
-        if (n >= d) {
-            n -= d;
-            q |= 1u;
-        }
+    unsigned left = 30;
+    while (left && n) {
+        unsigned k = (unsigned)__builtin_clz(n);
+        if (k > left)
+            k = left;
+        uint32_t v = n << k, digit = v / d;
+        n = v - digit * d;
+        q = (q << k) | digit;
+        left -= k;
     }
-    return (int32_t)q;
+    return (int32_t)(q << left);
 }
 
 static int64_t cutoff_g(int32_t cutoff) { return pd_lut32(PD_SVF_G, pd_clamp(cutoff, 0, PD_PARAM_MAX)); }   /* tan(pi fc / fs), Q24 */

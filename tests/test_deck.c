@@ -471,6 +471,46 @@ static void test_tape(void)
     printf("deck scrub: a quarter loop moved the needle %u of %u in 50 ms, let go after\n", moved, LOOP);
 }
 
+static void test_loopfx(void)
+{
+    static int16_t render[14 * BEAT];
+    rig r;
+    rig_init(&r, loop_pcm);
+    record(&r);
+    unsigned w = 0;
+    run(&r, 2 * BEAT, render + w);
+    w += 2 * BEAT;
+    static const unsigned MODES[5] = { PD_LFX_GRAIN, PD_LFX_REV, PD_LFX_HALF, PD_LFX_CHOP, PD_LFX_RISER };
+    static const uint32_t WANT[5] = { PD_DK_GRAIN, PD_DK_REV, PD_DK_HALF, PD_DK_CHOP, PD_DK_RISER };
+    for (unsigned i = 0; i < 5u; i++) {
+        pd_deck_loopfx(r.deck.state, MODES[i], 1);
+        run(&r, BEAT, render + w);
+        w += BEAT;
+        pd_deck_info di;
+        pd_deck_get_info(r.deck.state, &di);
+        CHECK(di.mode == WANT[i], "lfx %s: mode %u want %u", PD_LFX_NAME[MODES[i]], di.mode, WANT[i]);
+        if (MODES[i] == PD_LFX_GRAIN) {
+            uint32_t gp0 = di.pos;
+            pd_deck_scrub(r.deck.state, (int32_t)(LOOP / 4));
+            run(&r, BEAT, render + w);
+            w += BEAT;
+            pd_deck_get_info(r.deck.state, &di);
+            CHECK(di.mode == PD_DK_GRAIN && di.pos != gp0, "grain scrub stayed in GRAIN and moved");
+        } else {
+            run(&r, BEAT, render + w);
+            w += BEAT;
+        }
+        pd_deck_loopfx(r.deck.state, MODES[i], 0);
+        run(&r, PD_BLOCK * 2, NULL);
+        CHECK(deck_mode(&r) == PD_DK_OFF, "lfx %s release: mode %u", PD_LFX_NAME[MODES[i]], deck_mode(&r));
+        CHECK(loop_pos(&r) == grid_pos(&r), "lfx %s: grid drifted", PD_LFX_NAME[MODES[i]]);
+    }
+    run(&r, 2 * BEAT, render + w);
+    w += 2 * BEAT;
+    save("deck_loopfx.wav", render, w);
+    printf("deck loopfx: GRAIN(+scrub), REVERSE, HALF, CHOP, RISER ok and grid-locked\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1)
@@ -482,6 +522,7 @@ int main(int argc, char **argv)
     test_free();
     test_routine();
     test_tape();
+    test_loopfx();
     printf("%d of %d checks failed\n", fails, checks);
     return fails != 0;
 }
