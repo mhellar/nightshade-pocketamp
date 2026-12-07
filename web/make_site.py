@@ -67,9 +67,9 @@ def main(pkg, version, out):
     links = "".join(f'<li><a href="{p.name}">{p.name}</a></li>\n' for p in lic if p.parent.name == "LICENSES")
     (out / "firmware" / "LICENSES" / "index.html").write_text(      # Pages lists no folders
         f'<!doctype html>\n<meta charset="utf-8">\n<title>Pendel: licences</title>\n<ul>\n{links}</ul>\n')
-    (out / "index.html").write_text('<!doctype html>\n<meta charset="utf-8">\n<title>Pendel</title>\n'
+    (out / "index.html").write_text('<!doctype html>\n<meta charset="utf-8">\n<title>SKRATCH // WOB</title>\n'
                                     '<meta http-equiv="refresh" content="0; url=installer/">\n'
-                                    '<a href="installer/">Pendel installer</a>\n')
+                                    '<a href="installer/">SKRATCH // WOB installer</a>\n')
     print(f"{out}: installer for {product} ({version}), {name} {meta['sha256'][:16]}…")
 
 

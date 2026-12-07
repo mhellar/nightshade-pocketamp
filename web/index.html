@@ -5,7 +5,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pendel</title>
+<title>SKRATCH // WOB installer</title>
 <style>
   /* the simulator's look (sim/index.html) */
   :root { --bg: #1b1c1e; --surf: #2b2d31; --raise: #3a3d42; --theme: #e8b341; --ink: #222; --text: #e9e6df; --mid: #9a978f;
@@ -46,7 +46,7 @@
 </head>
 <body>
 <main>
-  <header><h1>Pendel</h1><button class="lang" id="lang"></button></header>
+  <header><h1>SKRATCH // WOB</h1><button class="lang" id="lang"></button></header>
   <section class="card">
   <p data-t="intro"></p>
   <p data-t="warn"></p>
@@ -64,7 +64,8 @@
   <progress id="bar" max="100" value="0"></progress>
   <p id="status" aria-live="polite"></p>
   <pre id="log"></pre>
-  <footer><p class="small">Pendel by Leo Kuroshita (@kurogedelic), <a href="https://hugelton.com" target="_blank" rel="noopener">Hügelton Instruments</a>.
+  <footer><p class="small">SKRATCH // WOB, a wobble bass and looper fork of Pendel: <a href="https://github.com/mhellar/wobblelooperpocketamp" target="_blank" rel="noopener">github.com/mhellar/wobblelooperpocketamp</a> (<a href="https://github.com/mhellar/wobblelooperpocketamp/blob/main/docs/MANUAL.md" target="_blank" rel="noopener">manual</a>).<br>
+    Pendel by Leo Kuroshita (@kurogedelic), <a href="https://hugelton.com" target="_blank" rel="noopener">Hügelton Instruments</a>.
     Hardware layer: <a href="https://github.com/hugelton/pendel-bsp" target="_blank" rel="noopener">pendel-bsp</a> (MPL-2.0), a branch of
     <a href="https://github.com/hugelton/felucca-bsp" target="_blank" rel="noopener">felucca-bsp</a>; the update follows
     <a href="https://github.com/hugelton/Felucca" target="_blank" rel="noopener">Felucca</a>'s.<br>
@@ -163,7 +164,7 @@ window.addEventListener("beforeunload", (e) => { if (writing) { e.preventDefault
     if (productOf(pkg) !== meta.product || !(await pinned(pkg))) { sayK("badpkg"); return; }
     pkgBytes = pkg;
     image = logicalImage(pkg);
-    say(`Pendel ${meta.version}`);
+    say(`SKRATCH // WOB ${meta.version}`);
     lock(false);
   } catch (e) { sayK("loadfail", e.message); }
 })();

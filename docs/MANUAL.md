@@ -73,8 +73,10 @@ genuine file, which it checks by its SHA-256. Keep a copy before you start.
 python tools/pa_install.py "Pocket AMP V1.05 official.fwsc" --yes
 ```
 
-The web installer at [hugelton.github.io/Pendel](https://hugelton.github.io/Pendel/) installs upstream Pendel, not
-this build. It can still put the official firmware back.
+**Or from the browser:** open the [SKRATCH // WOB web installer](https://mhellar.github.io/wobblelooperpocketamp/) in Chrome or Edge with the amp plugged in
+and press Install. It uses Web MIDI, so you don't need Python. Its "Return to the official firmware" button takes
+M-VAVE's file and puts the amp back to stock. (Upstream's installer at hugelton.github.io/Pendel installs plain
+Pendel, not this build.)
 
 If something goes wrong mid-flash, the amp falls back to its boot loader after a crash or failed boots, and you can
 flash again from there. Flashing is at your own risk.

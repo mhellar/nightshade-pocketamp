@@ -21,6 +21,9 @@
 > **[docs/CONTROLLER_MAPPING.md](docs/CONTROLLER_MAPPING.md)** has the full MIDI map, the map file format, and how to
 > change it with an AI coding agent.
 >
+> **Install from the browser:** [mhellar.github.io/wobblelooperpocketamp](https://mhellar.github.io/wobblelooperpocketamp/) (Chrome or Edge, amp plugged in by
+> USB). Upstream's installer further down installs plain Pendel, not this build. Or from the command line:
+>
 > ```
 > pip install mido python-rtmidi
 > python tools/pa_install.py skratch-wob3-mod-usbaudio.fwsc --yes   # flash (release asset)
