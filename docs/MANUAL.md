@@ -413,7 +413,7 @@ the bridge through loopMIDI instead.
 See [BUILDING.md](../BUILDING.md). In short:
 
 ```
-git clone --recurse-submodules <this repo>
+git clone --recurse-submodules https://github.com/mhellar/wobblelooperpocketamp.git
 make test && make wob && make deck && make punch   # DSP tests on your computer
 make sim                                           # the browser simulator, in sim/
 make ui
