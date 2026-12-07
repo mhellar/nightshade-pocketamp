@@ -1,3 +1,4 @@
 [submodule "firmware/bsp"]
 	path = firmware/bsp
-	url = https://github.com/hugelton/pendel-bsp.git
+	url = https://github.com/mhellar/pendel-bsp.git
+	branch = uac-int-fix
