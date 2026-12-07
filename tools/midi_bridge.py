@@ -7,9 +7,14 @@ app.c: app_led_next) go back to the nanoKONTROL2.
   midi_bridge.py              forward from every input that is not the Pocket AMP
   midi_bridge.py --list       show the ports
   midi_bridge.py --ch2        also force the pads' notes / CCs onto channel 2 (PUNCH from any page)
+  midi_bridge.py --map maps/my_controller.json
+                              translate another controller into nanoKONTROL2 / deck / PUNCH messages (repeatable);
+                              see docs/CONTROLLER_MAPPING.md and maps/
+  midi_bridge.py --learn      print every incoming message as a ready-to-paste "in" rule (to build a map)
 A nanoKONTROL always goes to channel 3 (app.c: nano_midi); on connecting, its LED mode is set to EXTERNAL in the
 current scene only (not written to its memory: power it off and on to undo). Devices plugged in later, or the
 Pocket AMP coming back after a flash, are picked up. Ctrl-C stops it."""
+import json
 import sys
 import time
 
@@ -22,6 +27,85 @@ KORG = [0x42, 0x40, 0x00, 0x01, 0x13, 0x00]  # KORG, global channel 1, nanoKONTR
 
 def is_amp(n):
     return any(a in n for a in AMPS)
+
+
+# ---------------------------------------------------------------- maps ---
+# A map turns any controller into the controls the firmware already knows. Targets can be written by name:
+# a nanoKONTROL2 control (sent on channel 3, the firmware's NANO_CH) or a raw message.
+NANO_NAMES = {}
+for _i in range(8):
+    NANO_NAMES[f"F{_i + 1}"] = _i          # faders      CC 0..7
+    NANO_NAMES[f"K{_i + 1}"] = 16 + _i     # knobs       CC 16..23
+    NANO_NAMES[f"S{_i + 1}"] = 32 + _i     # S buttons   CC 32..39
+    NANO_NAMES[f"M{_i + 1}"] = 48 + _i     # M buttons   CC 48..55
+    NANO_NAMES[f"R{_i + 1}"] = 64 + _i     # R buttons   CC 64..71
+NANO_NAMES.update({"PLAY": 41, "STOP": 42, "REW": 43, "FF": 44, "REC": 45, "CYCLE": 46,
+                   "TRACK<": 58, "TRACK>": 59, "MARKER_SET": 60, "MARKER<": 61, "MARKER>": 62})
+
+
+def _norm_out(o):
+    """A target: "F1" / "REC" (nanoKONTROL2 names) or {"type": "cc"|"note", "channel": 1..16, "number": n}."""
+    if isinstance(o, str):
+        key = o.strip().upper()
+        if key not in NANO_NAMES:
+            raise ValueError(f"unknown target {o!r}; names: {', '.join(NANO_NAMES)}")
+        return {"type": "cc", "channel": 3, "number": NANO_NAMES[key]}
+    t = o.get("type", "cc")
+    if t not in ("cc", "note"):
+        raise ValueError(f"out type must be cc or note, not {t!r}")
+    return {"type": t, "channel": int(o.get("channel", 1)), "number": int(o["number"])}
+
+
+def load_map(path):
+    with open(path, encoding="utf-8") as f:
+        m = json.load(f)
+    rules = []
+    for r in m.get("rules", []):
+        i = r["in"]
+        t = i.get("type", "cc")
+        if t not in ("cc", "note"):
+            raise ValueError(f"{path}: in type must be cc or note, not {t!r}")
+        rules.append({"type": t, "channel": i.get("channel"), "number": int(i["number"]),
+                      "out": _norm_out(r["out"]), "invert": bool(r.get("invert", False)),
+                      "toggle": bool(r.get("toggle", False)), "state": False})
+    return {"name": m.get("name", path), "match": m["match"], "passthrough": bool(m.get("passthrough", False)),
+            "rules": rules}
+
+
+def apply_map(mp, m):
+    """The messages a controller's message becomes under a map (maybe none)."""
+    if m.type == "control_change":
+        kind, num, val, gate = "cc", m.control, m.value, m.value >= 64
+    elif m.type in ("note_on", "note_off"):
+        on = m.type == "note_on" and m.velocity > 0
+        kind, num, val, gate = "note", m.note, (m.velocity if on else 0), on
+    else:
+        return [m] if mp["passthrough"] else []
+    out = []
+    for r in mp["rules"]:
+        if r["type"] != kind or r["number"] != num:
+            continue
+        if r["channel"] is not None and int(r["channel"]) != m.channel + 1:
+            continue
+        if r["toggle"]:                    # a momentary button made latching: each press flips it
+            if not gate:
+                continue
+            r["state"] = not r["state"]
+            gate, val = r["state"], 127 if r["state"] else 0
+        if r["invert"]:
+            val, gate = 127 - val, not gate
+        o = r["out"]
+        ch = o["channel"] - 1
+        if o["type"] == "cc":              # a note into a CC: pressed 127, let go 0
+            v = val if kind == "cc" else (127 if gate else 0)
+            out.append(mido.Message("control_change", channel=ch, control=o["number"], value=v))
+        elif gate:                         # a CC into a note: 64 and up is pressed
+            out.append(mido.Message("note_on", channel=ch, note=o["number"], velocity=max(1, val) if kind == "note" else 127))
+        else:
+            out.append(mido.Message("note_off", channel=ch, note=o["number"], velocity=0))
+    if not out and mp["passthrough"]:
+        out.append(m)
+    return out
 
 
 def nano_external_leds(inp, out):
@@ -57,24 +141,43 @@ def main():
         print("outputs:", mido.get_output_names())
         return
     force = "--ch2" in sys.argv
+    learn = "--learn" in sys.argv
+    maps = []
+    args = sys.argv[1:]
+    for k, a in enumerate(args):
+        if a == "--map" and k + 1 < len(args):
+            maps.append(load_map(args[k + 1]))
+            print(f"map: {maps[-1]['name']}  (ports matching {maps[-1]['match']!r}, {len(maps[-1]['rules'])} rules)",
+                  flush=True)
     amp = {"out": None, "in": None, "name": None}
     nano_outs = {}                        # the nanoKONTROL2s' own ports (their lights)
 
     def to_amp(name):
-        ch = 2 if NANO in name else 1 if force else None
+        mp = next((x for x in maps if x["match"].lower() in name.lower()), None)
+        ch = None if mp else 2 if NANO in name else 1 if force else None
 
         def cb(m):
             if m.type == "sysex":
                 return                    # (the nanoKONTROL2's scene replies)
-            if ch is not None and hasattr(m, "channel"):
-                m = m.copy(channel=ch)
-            if amp["out"] is not None:
-                try:
-                    amp["out"].send(m)
-                except Exception:
-                    pass
-            if m.type in ("note_on", "note_off", "control_change", "program_change", "pitchwheel", "aftertouch"):
-                print(f"{name[:24]:24}  {m}", flush=True)
+            if learn and m.type in ("control_change", "note_on"):
+                if m.type == "control_change":
+                    rule = {"type": "cc", "channel": m.channel + 1, "number": m.control}
+                else:
+                    rule = {"type": "note", "channel": m.channel + 1, "number": m.note}
+                print(f"{name[:24]:24}  {{\"in\": {json.dumps(rule)}, \"out\": \"?\"}}", flush=True)
+            if mp is not None:
+                msgs = apply_map(mp, m)
+            else:
+                msgs = [m.copy(channel=ch) if ch is not None and hasattr(m, "channel") else m]
+            for o in msgs:
+                if amp["out"] is not None:
+                    try:
+                        amp["out"].send(o)
+                    except Exception:
+                        pass
+                if not learn and o.type in ("note_on", "note_off", "control_change", "program_change", "pitchwheel",
+                                            "aftertouch"):
+                    print(f"{name[:24]:24}  {o}", flush=True)
         return cb
 
     def from_amp(m):                      # the lights: CCs on channel 3 -> the nanoKONTROL2 on its channel 1

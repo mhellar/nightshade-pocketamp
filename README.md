@@ -2,6 +2,34 @@
 
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
+> **This is a fork: SKRATCH // WOB**, a wobble bass and looper build of Pendel for the M-VAVE Pocket AMP (branch
+> `usb-audio`). Upstream Pendel is [hugelton/Pendel](https://github.com/hugelton/Pendel); everything below this box
+> is its README.
+>
+> - **WOB**: a dubstep wobble bass with three voices (WOBBLE / RIDDIM / GROWL), 6 LFO shapes, 5 MOD modes, WARP and
+>   DIVE, locked to the looper's bar
+> - **GRAB + LOOP FX**: grab the last beat(s) of what's playing, then FREEZE / GRAIN / REVERSE / HALF / CHOP / RISER
+>   it, scratch it, brake it, backspin it
+> - **TAPE**: the looper gains WEAR and EVOLVE (the loop rewrites itself as it plays) and a fader to scrub it
+> - **PUNCH**: 36 punch-in effects on pads
+> - **USB audio**: 2 in / 2 out at 44.1 kHz, plus the console
+>
+> **[Manual](docs/MANUAL.md)** · **[Cheat sheet](docs/CHEATSHEET.md)** · **[Map your own controller](docs/CONTROLLER_MAPPING.md)**
+>
+> It's played from a computer over USB MIDI with [`tools/midi_bridge.py`](tools/midi_bridge.py). The layout is made
+> for a KORG nanoKONTROL2, and **any other controller** works through a map file, with no reflash needed:
+> **[docs/CONTROLLER_MAPPING.md](docs/CONTROLLER_MAPPING.md)** has the full MIDI map, the map file format, and how to
+> change it with an AI coding agent.
+>
+> ```
+> pip install mido python-rtmidi
+> python tools/pa_install.py skratch-wob3-mod-usbaudio.fwsc --yes   # flash (release asset)
+> python tools/midi_bridge.py                                        # nanoKONTROL2
+> python tools/midi_bridge.py --map maps/my_controller.json          # anything else
+> ```
+>
+> Flashing is at your own risk. Keep M-VAVE's official `.fwsc` to go back to stock (`pa_install.py` flashes it too).
+
 ![Pendel's screens: HOME, the effects, the amp, the tape and MENU, in three palettes](docs/screens.png)
 
 ## Overview
