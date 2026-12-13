@@ -100,7 +100,14 @@ static struct {
     /* the toast */
     const char *toast;
     uint32_t toast_t;
+    /* the show: the ignition's start, the last touch, the wheel's way, the sound's level (for its hits) */
+    uint32_t intro_t, touch_t, hit_t;
+    uint8_t intro_on;
+    int8_t dir;
+    uint32_t level_avg;
 } fw;
+#define INTRO_MS 2600u
+#define IDLE_MS 20000u
 
 /* the keys */
 static struct {
@@ -726,6 +733,11 @@ void app_keys(uint8_t down, uint32_t now)
 {
     uint8_t pressed = down & (uint8_t)~k.down, released = k.down & (uint8_t)~down;
     frame_now = now;
+    if (down) {
+        fw.touch_t = now;
+        if (pressed)
+            fw.intro_on = 0;                                 /* any key: the show is over */
+    }
     looper_keys(pressed, released, down, now);
 
     /* HOME: tap = GRAB (in the drawer: close it), held = the drawer; with PUSH = brake, with the wheel = a trim */
@@ -812,6 +824,9 @@ void app_knob(int32_t det, uint32_t now)
     int32_t a = det < 0 ? -det : det, inst = (int32_t)((uint32_t)a * 1000u / (dt < 8u ? 8u : dt));
     frame_now = now;
     fw.wangle = (uint16_t)(fw.wangle + det * (int32_t)(65536u / WHEEL_DETENTS));
+    fw.dir = (int8_t)(det > 0 ? 1 : -1);
+    fw.touch_t = now;
+    fw.intro_on = 0;
     if (inst > fw.speed)
         fw.speed = (fw.speed + inst * 3) / 4;
     fw.turn_t = now;
@@ -1153,6 +1168,15 @@ void app_frame(uint32_t now)
     frame_now = now;
     fill_loop();
     fill_tempo();
+    {   /* a hit in the sound: the frame's peak well over its running level */
+        uint32_t p = peak_out;
+        mdl.wpulse = 0;
+        if (p > 5000u && p * 2u > fw.level_avg * 3u && now - fw.hit_t > 110u) {
+            mdl.wpulse = (uint8_t)(p > 32000u ? 255u : p * 255u / 32000u);
+            fw.hit_t = now;
+        }
+        fw.level_avg = (fw.level_avg * 7u + p) / 8u;
+    }
     mdl.in_level = peak_in > mdl.in_level ? peak_in : (uint16_t)(mdl.in_level - (mdl.in_level >> 3));
     mdl.out_level = peak_out > mdl.out_level ? peak_out : (uint16_t)(mdl.out_level - (mdl.out_level >> 3));
     peak_in = peak_out = 0;
@@ -1197,6 +1221,19 @@ void app_frame(uint32_t now)
         fill_drawer();
     else
         fill_wheel(now);
+    if (!fw.intro_t)
+        fw.intro_t = now ? now : 1u;
+    mdl.wintro = 0;
+    if (fw.intro_on && now - fw.intro_t < INTRO_MS)
+        mdl.wintro = (uint8_t)(1u + (now - fw.intro_t) * 254u / INTRO_MS);
+    else
+        fw.intro_on = 0;
+    mdl.widle = now - fw.touch_t > IDLE_MS && !fw.intro_on;
+    mdl.wdir = fw.dir ? fw.dir : 1;
+    {   /* the tachometer: the wheel's own turns a minute; DECK at rest, the platter's 33 */
+        uint32_t rpm10 = (uint32_t)fw.speed * 600u / WHEEL_DETENTS;
+        mdl.wrpm10 = (uint16_t)(fw.mode == M_DECK && rpm10 < 20u ? 333u : rpm10);
+    }
     mdl.toast = fw.toast && now - fw.toast_t < TOAST_MS ? fw.toast : NULL;
     if (fw.drawer && mdl.toast)
         mdl.toast = NULL;
@@ -1266,6 +1303,7 @@ void app_init(uint32_t palette)
         if (!*n && !*c)
             break;
     }
+    fw.intro_on = 1;                                         /* the ignition, at the first frame */
     mdl.batt = 0xFF;
     mdl.palette = (uint8_t)(i < ui_palette_count() ? i : 0u);
     ui_init(mdl.palette);

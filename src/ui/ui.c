@@ -991,6 +991,133 @@ static uint32_t glow_step(int32_t ri, uint32_t fc, int lv)
     return v;
 }
 
+/* ------------------------------------------------------------- the show --- */
+/* Light thrown into the glow buffer once a frame, so it trails off as the segments do: shockwaves out from the axle
+ * on each hit in the sound, a wave in on a change of mode, sparks off the needle when the wheel is flicked, the radar
+ * when it is left alone, and the ignition at power-on. All in the glass's own cells (screen-fixed). */
+#define FC_LO 60                                             /* the cells round the wheel that can be on the screen */
+#define FC_HI 140
+static struct {
+    int16_t pos[4];                                          /* waves: the ring, Q4 (-1: none) */
+    int8_t dir[4];
+    uint8_t amp[4];
+    int16_t sr[24], sf[24], vr[24], vf[24];                  /* sparks: ring and cell Q4, their speeds */
+    uint8_t life[24];
+    uint8_t mode, rng_seeded;
+    uint32_t rng, sweep;
+} fx;
+
+static uint32_t fx_rand(void)
+{
+    fx.rng = fx.rng * 1664525u + 1013904223u;
+    return fx.rng >> 8;
+}
+
+static void glow_inject(int32_t ri, int32_t fc, uint32_t v)
+{
+    if (ri < 0 || ri >= NROWS || fc < 0 || fc >= (int32_t)GLOW_CELLS)
+        return;
+    if (glow_at[ri][fc] != glow_frame) {                     /* bring it up to this frame first (as it fades) */
+        uint32_t g = glow[ri][fc], n = (uint8_t)(glow_frame - glow_at[ri][fc]);
+        if (n > 6u)
+            n = 6u;
+        while (n--)
+            g = g * 5u / 8u;
+        glow[ri][fc] = (uint8_t)g;
+        glow_at[ri][fc] = glow_frame;
+    }
+    if (v > glow[ri][fc])
+        glow[ri][fc] = (uint8_t)(v > 255u ? 255u : v);
+}
+
+static void wave(int dir, uint32_t amp)
+{
+    unsigned i, best = 0;
+    for (i = 0; i < 4u; i++)
+        if (fx.pos[i] < 0 || fx.amp[i] < fx.amp[best])
+            best = i;
+    for (i = 0; i < 4u; i++)
+        if (fx.pos[i] < 0) {
+            best = i;
+            break;
+        }
+    fx.pos[best] = (int16_t)(dir > 0 ? 0 : (NROWS - 1) * 16);
+    fx.dir[best] = (int8_t)dir;
+    fx.amp[best] = (uint8_t)amp;
+}
+
+static void fx_frame(const ui_model_t *m)
+{
+    unsigned i;
+    int32_t f;
+    if (!fx.rng_seeded) {
+        for (i = 0; i < 4u; i++)
+            fx.pos[i] = -1;
+        fx.rng = 0x9E3779B9u;
+        fx.rng_seeded = 1;
+        fx.mode = m->wmode;
+    }
+    if (m->wmode != fx.mode) {                               /* a new mode: a wave closes in */
+        fx.mode = m->wmode;
+        wave(-1, 255);
+    }
+    if (m->wpulse)                                           /* a hit: a shockwave out */
+        wave(1, 120u + m->wpulse / 2u);
+    for (i = 0; i < 4u; i++) {
+        if (fx.pos[i] < 0)
+            continue;
+        for (f = FC_LO; f < FC_HI; f++)
+            glow_inject(fx.pos[i] >> 4, f, fx.amp[i]);
+        fx.pos[i] = (int16_t)(fx.pos[i] + fx.dir[i] * 22);   /* ~1.4 rings a frame */
+        fx.amp[i] = (uint8_t)(fx.amp[i] * 7u / 8u);
+        if (fx.pos[i] < 0 || fx.pos[i] >= NROWS * 16 || fx.amp[i] < 20u)
+            fx.pos[i] = -1;
+    }
+    if (m->wspeed > 60) {                                    /* sparks off the needle, flung the way it turns */
+        unsigned n = (unsigned)m->wspeed / 60u;
+        for (i = 0; i < 24u && n; i++)
+            if (!fx.life[i]) {
+                fx.sr[i] = (int16_t)((NROWS - 2 - (int32_t)(fx_rand() % 6u)) * 16);
+                fx.sf[i] = (int16_t)((int32_t)(WNEEDLE / CELL_A) * 16);
+                fx.vf[i] = (int16_t)(m->wdir * (14 + (int32_t)(fx_rand() % 30u)) * (m->wspeed / 40 + 1) / 2);
+                fx.vr[i] = (int16_t)((int32_t)(fx_rand() % 17u) - 8);
+                fx.life[i] = (uint8_t)(10u + fx_rand() % 10u);
+                n--;
+            }
+    }
+    for (i = 0; i < 24u; i++) {
+        if (!fx.life[i])
+            continue;
+        glow_inject(fx.sr[i] >> 4, fx.sf[i] >> 4, 120u + fx.life[i] * 7u);
+        fx.sr[i] = (int16_t)(fx.sr[i] + fx.vr[i]);
+        fx.sf[i] = (int16_t)(fx.sf[i] + fx.vf[i]);
+        fx.vf[i] = (int16_t)(fx.vf[i] * 15 / 16);
+        fx.life[i]--;
+    }
+    if (m->widle || (m->wintro && m->wintro < 150)) {        /* the scanner: a beam swept to and fro across the glass
+                                                              * (and the ignition's, faster) */
+        uint32_t span = 2u * (122u - 86u), p;
+        fx.sweep += m->wintro ? 3u : 1u;
+        p = fx.sweep % span;
+        f = 86 + (int32_t)(p < span / 2u ? p : span - p);
+        for (i = 0; i < (unsigned)NROWS; i++)
+            glow_inject((int32_t)i, f, 255u);
+    }
+    if (m->wintro) {                                         /* the ignition: the rings come on outward, then a wave */
+        int32_t lit = m->wintro * NROWS / 120;
+        for (i = 0; i < (unsigned)NROWS && (int32_t)i < lit; i++) {
+            unsigned k;
+            for (k = 0; k < 4u; k++)                         /* the segments flicker on as the filament warms */
+                glow_inject((int32_t)i, 78 + (int32_t)(fx_rand() % 50u), 140u + fx_rand() % 116u);
+        }
+        if (lit > 0 && lit <= NROWS)                         /* the ring coming on now: whole */
+            for (f = 78; f < 128; f++)
+                glow_inject(lit - 1, f, 255u);
+        if (m->wintro >= 150 && m->wintro < 160)
+            wave(1, 255);
+    }
+}
+
 /* the picture: every pixel of the band right of the column, by its radius and angle round the axle */
 static void wheel_band(const ui_model_t *m)
 {
@@ -1020,7 +1147,7 @@ static void wheel_band(const ui_model_t *m)
                 } else if (a % CELL_A < 70u)                  /* cells on the wheel: their gaps */
                     continue;
                 if (ri != last_ri || ci != last_ci || m->wmode == UI_W_MORPH) {
-                    lv = wheel_cell(m, ri, a, rel);
+                    lv = m->wintro && m->wintro < 170 ? C_GHOST : wheel_cell(m, ri, a, rel);
                     last_ri = ri;
                     last_ci = ci;
                 }
@@ -1098,6 +1225,25 @@ static void wheel_page(const ui_model_t *m)
     if (cv_oy == 0) {                                         /* (the first strip: a new frame) */
         glow_frame++;
         glow_lut_make();
+        fx_frame(m);
+    }
+    if (m->wintro) {                                          /* the ignition: the band, and the name typed in */
+        static const char WORD[] = "FLYWHEEL";
+        char t[9];
+        int32_t n = m->wintro * 9 / 140, j;
+        wheel_band(m);
+        for (j = 0; j < 8 && j < n; j++)
+            t[j] = WORD[j];
+        t[j] = 0;
+        cv_text(4, 92, &AF_M, t, T_THEME);
+        if (n < 8 && (m->wintro >> 3) & 1)
+            cv_rect(4 + text_w(&AF_M, t) + 2, 92, 8, 15, T_ACCENT);   /* the cursor */
+        if (m->wintro > 150) {
+            cv_text_on(4, 116, &AF_S, "ENGAGED", ux_mix(T_BG, T_ACCENT, (m->wintro - 150) * 100 / 105), T_BG);
+            seg_text(4, 140, 14, "00", ux_mix(T_BG, T_THEME, 60));
+        }
+        cv_rect(3, HEAD_H + 1, (WCOL - 8) * m->wintro / 255, 1, T_THEME);
+        return;
     }
     static const char *const ANN[UI_W_MODES] = { "D", "C", "E", "M", "S" };
     char b[8];
@@ -1155,6 +1301,14 @@ static void wheel_page(const ui_model_t *m)
             cv_key_hint(4, 168 + i * 19, KEY_KC[m->whint_key[i] % sizeof KEY_KC], m->whint[i], 1, T_BG);
     if (m->toast && m->toast[0])
         cv_text_fit(4, 213, &AF_S, m->toast, T_ACCENT, T_BG, WCOL - 8);
+    {   /* the tachometer, through the glass at the band's foot */
+        char r[8];
+        put_u(r, (m->wrpm10 + 5u) / 10u);
+        cv_rect(148, 214, 86, 22, T_BG);
+        cv_frame(148, 214, 86, 22, ux_mix(T_BG, T_THEME, 30));
+        cv_text(153, 218 + 4, &AF_S, "RPM", T_MID);
+        seg_text(184, 218, 14, r, m->wspeed > 2 ? T_ACCENT : T_THEME);
+    }
 }
 
 

@@ -99,6 +99,7 @@ static void shot(const char *name)
     }
     fclose(f);
     const ui_model_t *m = app_model();
+    printf("  idle %d intro %d  ", m->widle, m->wintro);
     printf("  %-16s page %d mode %d  %-10s %-11s %-12s loop %d  peak %5d\n", name, m->page, m->wmode,
            m->wlabel ? m->wlabel : "", m->wvalue, m->wnote ? m->wnote : "", m->loop_state, peak);
     peak = 0;
@@ -117,7 +118,13 @@ int main(int argc, char **argv)
     app_power(-1, 1);
     ui_splash("FLY-dev");
     shot("00_splash");
-    run(400);
+    run(600);
+    shot("01a_intro");
+    run(900);
+    shot("01b_intro");
+    run(800);
+    shot("01c_intro");
+    run(600);
     shot("01_deck_empty");
     EXPECT(app_model()->page == UI_PAGE_WHEEL && app_model()->wmode == UI_W_DECK, "not on DECK");
 
@@ -239,6 +246,14 @@ int main(int argc, char **argv)
     keys &= (uint8_t)~APP_K_SEL;
     run(1500);
     shot("44_slice_back");
+
+    /* left alone: the radar */
+    run(21000);
+    shot("45_idle_radar");
+    run(300);
+    shot("46_idle_radar");
+    run(300);
+    shot("47_idle_radar");
 
     /* back round to DECK, clear */
     tap(APP_K_DN);

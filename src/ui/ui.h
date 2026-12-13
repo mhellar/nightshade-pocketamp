@@ -118,6 +118,11 @@ typedef struct {
     uint8_t wslice, wnslice;           /* SLICE: the slice in hand, how many */
     uint8_t whint_key[2];              /* two hints down the left column: UI_KEY_* and a word */
     const char *whint[2];
+    /* the show: the power-on ignition (0 done, 1 .. 255 how far), a hit in the sound this frame (0 none, its
+     * strength), the wheel's direction (+1 / -1), its speed (RPM x 10, for the tachometer), left alone (the radar) */
+    uint8_t wintro, wpulse, widle;
+    int8_t wdir;
+    uint16_t wrpm10;
 } ui_model_t;
 void ui_init(uint32_t palette);
 void ui_palette(uint32_t i);              /* the colours, live */
