@@ -68,7 +68,7 @@ static const char *const DRAWER_LABEL[D_ROWS] = { "AMP", "SKRATCH LVL", "TAPE WE
                                                   "INPUT GAIN", "LOOK", "COLOR", "VERSION" };
 static const char *const LOOK_NAME[] = { "ORBIT", "VFD 89" };
 static const char *const AMP_NAME[PD_AMP_MODELS] = { "OFF", "CLEAN", "CRUNCH", "LEAD" };
-static const char *const COLOR_NAME[] = { "ROTOR", "VFD 89", "NUCLEAR", "AMBER", "ICE", "MONO" };
+static const char *const COLOR_NAME[] = { "PURPLE", "ROTOR", "VFD 89", "NUCLEAR", "AMBER", "ICE", "MONO" };
 #define NCOLORS (sizeof COLOR_NAME / sizeof COLOR_NAME[0])
 
 static struct {
@@ -1312,8 +1312,8 @@ void app_init(uint32_t palette)
     fw.morph[S_CRYSTAL] = 18000;
     fw.morph[S_TALK] = 16384;
     fw.mode = M_DECK;
-    for (i = 0; i < ui_palette_count(); i++) {               /* ROTOR: the orange of the wheel's hub */
-        const char *n = ui_palette_name(i), *c = "ROTOR";
+    for (i = 0; i < ui_palette_count(); i++) {               /* PURPLE: the wheel's hub (was ROTOR, the orange one) */
+        const char *n = ui_palette_name(i), *c = "PURPLE";
         while (*n && *n == *c)
             n++, c++;
         if (!*n && !*c)
