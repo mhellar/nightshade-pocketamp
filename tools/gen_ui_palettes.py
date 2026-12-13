@@ -59,6 +59,8 @@ PALETTES = [
     ("NUCLEAR", (2, 8, 3),      (57, 255, 20),   (214, 255, 200), RED,       (236, 255, 170)),
     # FLYWHEEL: a late-80s car deck's amber fluorescent display on smoked glass
     ("VFD 89", (12, 7, 2),      (255, 156, 34),  (255, 200, 128), RED,       (255, 238, 196)),
+    # FLYWHEEL: the orange PLA hub (IMG_3877), pushed redder because the LCD and the camera turn orange yellow
+    ("ROTOR",  (14, 6, 0),      (255, 112, 0),   (255, 196, 140), RED,       (255, 236, 200)),
 ]
 BW = "MONO"
 BW_GREY = (82, 82, 82)             # MONO's one mid grey (RGB565 10/20/10): DIM LINE RAISE LANE
