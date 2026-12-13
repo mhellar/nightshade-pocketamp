@@ -207,7 +207,10 @@ def main():
             if a_out != amp["name"]:
                 for k in ("out", "in"):
                     if amp[k] is not None:
-                        amp[k].close()
+                        try:
+                            amp[k].close()
+                        except Exception:     # Windows: closing a port whose device is already gone raises
+                            pass
                         amp[k] = None
                 amp["name"] = a_out
                 if a_out:
