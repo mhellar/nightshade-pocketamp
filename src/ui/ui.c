@@ -870,86 +870,125 @@ static uint32_t wheel_angle(int32_t dx, int32_t dy)
     t = (ax * 1024) / (dy < 0 ? -dy : dy);           /* steeper than 45 degrees: from the vertical */
     return (uint32_t)(dy < 0 ? 49152 - atan_q(t) : 16384 + atan_q(t)) & 0xFFFFu;}
 
-static uint16_t wheel_px(const ui_model_t *m, int32_t r, uint32_t phi)
+/* The look: a late-80s car deck's amber display (a vacuum fluorescent one). Everything is cells, lit or not, and an
+ * unlit cell still shows faintly (the ghost of the segment); lit cells carry the display's fine mesh. Numbers are
+ * seven-segment digits with their ghost 8s behind them. */
+enum { C_OFF, C_GHOST, C_DIM, C_LIT, C_HOT };
+#define CELL_R 6               /* a ring of cells: 4 px lit, 2 px gap */
+#define CELL_A 341u            /* a cell's width round the wheel: 1/192 turn (~6.5 px at the band's middle) */
+#define NROWS ((WR1 - WR0 + CELL_R - 1) / CELL_R)
+
+/* a cell's level: ri the ring (0 inner .. NROWS - 1), a its place on the wheel (turning with it), rel from the
+ * needle (fixed), ci the cell round the wheel */
+static int wheel_cell(const ui_model_t *m, int32_t ri, uint32_t a, int32_t rel)
 {
-    const uint32_t a = (phi - m->wangle) & 0xFFFFu;          /* on the wheel: turns with it */
-    const int32_t rel = (int32_t)(int16_t)(uint16_t)(phi - WNEEDLE);  /* from the needle */
     const int hot = m->wflags & UI_WF_HOT, lit = m->wflags & UI_WF_LIT;
-    const uint16_t bed = ux_mix(T_BG, T_THEME, 7), groove = ux_mix(T_BG, T_THEME, hot ? 26 : 18);
-    uint16_t c = bed;
+    const uint32_t ci = a / CELL_A;
+    const int needle = rel > -(int32_t)CELL_A / 2 && rel < (int32_t)CELL_A / 2;
     switch (m->wmode) {
     case UI_W_DECK:
     case UI_W_CLOUD: {
-        if ((r & 3) == 0)
-            c = groove;                                      /* the grooves */
-        if (r >= 196 && r < 244 && m->wave_n) {             /* the record: the loop's peaks round the platter */
-            uint32_t b = (a * UI_WAVE) >> 16, f = (a * UI_WAVE) & 0xFFFFu;
-            int32_t amp = (b < m->wave_n ? m->wave[b] : 0) * 46 / 255;
-            if (f > 9000u && r - 197 < amp)
-                c = m->wmode == UI_W_CLOUD && lit ? ux_mix(T_THEME, T_ACCENT, 50) : T_THEME;
+        int lv = C_GHOST;
+        if (ri >= 8 && m->wave_n) {                          /* the record: the loop's peaks, a bar a cell */
+            uint32_t b = ci * UI_WAVE / (65536u / CELL_A);
+            int32_t amp = (b < m->wave_n ? m->wave[b] : 0) * (NROWS - 8) / 200;
+            if (ri - 8 < amp)
+                lv = m->wmode == UI_W_CLOUD && lit ? C_HOT : C_LIT;
+        } else if (m->wmode == UI_W_DECK) {
+            if (ci % 24u == 0u)                              /* the label's spokes */
+                lv = hot ? C_HOT : C_DIM;
+            else if (ri == 7)
+                lv = C_DIM;
+        } else {                                             /* the grains, scattered round the cloud */
+            uint32_t h = ci * 977u + (uint32_t)ri * 131u + (m->wphase >> 11) * 7919u;
+            h ^= h >> 7;
+            h *= 2654435761u;
+            if ((h >> 24) < (uint32_t)(lit ? 18 + m->wspeed / 4 : 5))
+                lv = lit ? C_HOT : C_DIM;
         }
-        if (m->wmode == UI_W_DECK && r < 190) {             /* the label's spokes */
-            uint32_t s = (a + 1024u) & 8191u;
-            if (s < 260u)
-                c = hot ? T_ACCENT : ux_mix(T_BG, T_THEME, 60);
-        }
-        if (m->wmode == UI_W_CLOUD && r < 194) {            /* the grains: sparks scattered round the cloud */
-            uint32_t cell = (a >> 9) * 977u + (uint32_t)(r >> 3) * 131u + (m->wphase >> 11) * 7919u;
-            cell ^= cell >> 7;
-            cell *= 2654435761u;
-            if ((cell >> 24) < (uint32_t)(lit ? 14 + m->wspeed / 4 : 4) && ((r & 7) < 3) && (a & 511u) < 200u)
-                c = lit ? T_ACCENT : ux_mix(T_BG, T_THEME, 55);
-        }
-        if (rel > -90 && rel < 90)                           /* the needle */
-            c = T_ACCENT;
-        break;
+        if (needle)
+            lv = C_HOT;
+        return lv;
     }
     case UI_W_ECHO: {
-        int32_t sp = 9 + m->wgauge / 1400, k;               /* the echoes: rings out from the axle, their spacing the
-                                                             * delay time, fading as the feedback lets them */
-        int32_t d = (r - WR0 + (int32_t)(m->wphase >> 9) % sp + sp) % sp;
-        k = (r - WR0) / sp;
-        if (d < 2) {
-            int32_t fade = 100 - k * (lit ? 6 : 14);
-            c = ux_mix(bed, lit ? T_ACCENT : T_THEME, fade < 8 ? 8 : fade);
-        }
-        {   uint32_t s = (a + 512u) & 4095u;                /* the reel's spokes, with the wheel */
-            if (s < 150u && r > 160 && r < 236)
-                c = hot ? T_ACCENT : ux_mix(T_BG, T_THEME, 45);
-        }
-        break;
+        int32_t sp = 2 + m->wgauge / 6000, ph = (int32_t)(m->wphase >> 12) % sp;   /* rings out, a ring an echo */
+        int32_t k = ri / sp;
+        if ((ri + sp - ph) % sp == 0)
+            return k < (lit ? 9 : 3) ? (lit ? C_HOT : C_LIT) : C_DIM;
+        if (ci % 32u == 0u && ri > 1 && ri < NROWS - 2)      /* the reel's spokes */
+            return hot ? C_LIT : C_DIM;
+        return C_GHOST;
     }
     case UI_W_MORPH: {
-        const int32_t span = 5200;                           /* the gauge: an arc down the clear band */
-        if (r >= 176 && r < 214 && rel > -span && rel < span) {
-            int32_t v = rel * 32767 / span, g = m->wgauge;
+        const int32_t span = 5200;
+        if (rel <= -span || rel >= span)
+            return ri == 6 || ri == 12 ? C_GHOST : C_OFF;
+        if (ri >= 7 && ri <= 11) {                           /* the bar graph, segment by segment */
+            int32_t v = (rel / (int32_t)CELL_A) * (int32_t)CELL_A * 32767 / span, g = m->wgauge;
             int on = m->wflags & UI_WF_BIPOLAR ? (g >= 0 ? v >= 0 && v <= g : v < 0 && v >= g) : v <= g * 2 - 32767;
-            c = m->wflags & UI_WF_DRY ? ux_mix(T_BG, T_THEME, 14) : on ? (hot ? T_ACCENT : T_THEME) : ux_mix(T_BG, T_THEME, 16);
-            if (r < 178 || r >= 212)
-                c = ux_mix(T_BG, T_THEME, 30);
-        } else if ((r & 7) == 0 && r < 172) {
-            uint32_t s = (a + 256u) & 2047u;                 /* ticks with the wheel */
-            if (s < 120u)
-                c = ux_mix(T_BG, T_THEME, hot ? 70 : 40);
+            if (m->wflags & UI_WF_DRY)
+                return C_GHOST;
+            return on ? (hot ? C_HOT : C_LIT) : C_GHOST;
         }
-        break;
+        if (ri == 13 || ri == 14) {                          /* the scale: a tick every 4 cells, longer every 16 */
+            int32_t q = (rel + 65536) / (int32_t)CELL_A;
+            return q % 4 == 0 && (ri == 13 || q % 16 == 0) ? C_DIM : C_OFF;
+        }
+        if (ri == 4 && ci % 8u == 0u)                        /* ticks turning with the wheel */
+            return hot ? C_LIT : C_DIM;
+        return C_OFF;
     }
     case UI_W_SLICE: {
         uint32_t n = m->wnslice ? m->wnslice : 16u, w = 65536u / n, i = a / w, f = a % w;
-        if (r >= 168 && r < 236 && f > 260u && f < w - 260u) {   /* the wedges, the one in hand at the needle */
+        if (ri >= 3 && ri <= 14 && f > CELL_A && f < w - CELL_A) {
             if (i == m->wslice)
-                c = lit ? T_ACCENT : T_THEME;
-            else
-                c = ux_mix(T_BG, T_THEME, i & 1u ? 22 : 30);
+                return lit ? C_HOT : C_LIT;
+            return i & 1u ? C_GHOST : C_DIM;
         }
-        if (rel > -90 && rel < 90 && r >= 160)
-            c = T_ACCENT;
-        break;
+        if (needle && ri >= 1)
+            return C_HOT;
+        return C_OFF;
     }
     default:
-        break;
+        return C_OFF;
     }
-    return c;
+}
+
+/* the glow: each segment on the glass has a brightness that eases up when it lights and fades when it goes out (a
+ * dimmed display's PWM, the phosphor's afterglow), so a spun wheel leaves amber trails. Kept per segment of the
+ * screen (not of the wheel), updated once a frame by the first pixel of it drawn */
+#define GLOW_CELLS (65536u / CELL_A + 1u)
+static uint8_t glow[NROWS][GLOW_CELLS], glow_at[NROWS][GLOW_CELLS];
+static uint8_t glow_frame;
+static const uint8_t LV_GLOW[5] = { 0, 0, 92, 210, 255 };
+
+static uint16_t glow_lut[2][64];                             /* the glow's colours, swapped for the panel: 64 steps, and
+                                                              * the same on the mesh's rows; made once a frame */
+static void glow_lut_make(void)
+{
+    for (uint32_t i = 0; i < 64u; i++) {
+        uint32_t g = i * 255u / 63u;
+        uint16_t c = g <= 210u ? ux_mix(ux_mix(T_BG, T_THEME, 9), T_THEME, (int32_t)(g * 100u / 210u))
+                               : ux_mix(T_THEME, T_ACCENT, (int32_t)((g - 210u) * 100u / 45u));
+        glow_lut[0][i] = swap16(c);
+        glow_lut[1][i] = swap16(ux_mix(c, T_BG, 30));
+    }
+}
+#define glow_px(g, y) glow_lut[(y) % 3 == 2][(g) >> 2]
+
+static uint32_t glow_step(int32_t ri, uint32_t fc, int lv)
+{
+    uint8_t *g = &glow[ri][fc];
+    uint32_t t = LV_GLOW[lv], v = *g, n = (uint8_t)(glow_frame - glow_at[ri][fc]);
+    if (n) {
+        glow_at[ri][fc] = glow_frame;
+        if (n > 6u)
+            n = 6u;
+        while (n--)
+            v = v > t ? t + (v - t) * 5u / 8u : v + (t - v) * 3u / 4u;   /* out slowly, in quickly */
+        *g = (uint8_t)v;
+    }
+    return v;
 }
 
 /* the picture: every pixel of the band right of the column, by its radius and angle round the axle */
@@ -959,64 +998,165 @@ static void wheel_band(const ui_model_t *m)
     strip_rows(&y0, &y1);
     for (y = y0; y < y1; y++) {
         const int32_t dy = y - UI_WHEEL_CY;
-        int32_t x = WCOL, r, dx = x - UI_WHEEL_CX, r2 = dx * dx + dy * dy;
-        r = (int32_t)isqrt((uint32_t)r2);
+        int32_t x = WCOL, r, dx = x - UI_WHEEL_CX, r2;
+        int32_t last_ri = -1, last_ci = -1, lv = 0;
+        uint16_t *row = &cv_px[(uint32_t)(y + cv_oy) * cv_w];
+        r = (int32_t)isqrt((uint32_t)(dx * dx + dy * dy));
         for (; x < W; x++, dx++) {
             r2 = dx * dx + dy * dy;
-            while (r > 0 && r * r > r2)                       /* the radius as x walks in: a step at most */
+            while (r > 0 && r * r > r2)
                 r--;
             if (r < WR0 || r >= WR1)
                 continue;
-            cv_px[(uint32_t)(y + cv_oy) * cv_w + (uint32_t)x] = swap16(wheel_px(m, r, wheel_angle(dx, dy)));
+            if ((r - WR0) % CELL_R >= CELL_R - 2)            /* the gap between rings */
+                continue;
+            {
+                const uint32_t phi = wheel_angle(dx, dy), a = (phi - m->wangle) & 0xFFFFu;
+                const int32_t rel = (int32_t)(int16_t)(uint16_t)(phi - WNEEDLE);
+                const int32_t ri = (r - WR0) / CELL_R, ci = (int32_t)(a / CELL_A);
+                if (m->wmode == UI_W_MORPH || (m->wmode != UI_W_SLICE && rel > -(int32_t)CELL_A && rel < (int32_t)CELL_A)) {
+                    if (((uint32_t)(rel + 65536) % CELL_A) < 70u)   /* fixed cells: their gaps */
+                        continue;
+                } else if (a % CELL_A < 70u)                  /* cells on the wheel: their gaps */
+                    continue;
+                if (ri != last_ri || ci != last_ci || m->wmode == UI_W_MORPH) {
+                    lv = wheel_cell(m, ri, a, rel);
+                    last_ri = ri;
+                    last_ci = ci;
+                }
+                if (lv)
+                    row[x] = glow_px(glow_step(ri, phi / CELL_A, lv), y);
+                else if (glow[ri][phi / CELL_A] > 8u)         /* nothing here now: what is left of the glow */
+                    row[x] = glow_px(glow_step(ri, phi / CELL_A, C_OFF), y);
+            }
         }
     }
 }
 
+/* ------------------------------------------------------- seven segments --- */
+/*  a
+ * f b
+ *  g
+ * e c
+ *  d   */
+static const uint8_t SEG7[10] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F };
+
+static void seg_digit(int32_t x, int32_t y, int32_t h, uint8_t bits, uint16_t on, uint16_t ghost)
+{
+    int32_t w = h / 2 + 1, t = h >= 18 ? 3 : 2, m = y + h / 2 - t / 2;
+    for (int s = 0; s < 7; s++) {
+        uint16_t c = bits & (1u << s) ? on : ghost;
+        switch (s) {
+        case 0: cv_rect(x + t, y, w - 2 * t, t, c); break;
+        case 1: cv_rect(x + w - t, y + t, t, h / 2 - t, c); break;
+        case 2: cv_rect(x + w - t, m + t, t, y + h - t - m - t, c); break;
+        case 3: cv_rect(x + t, y + h - t, w - 2 * t, t, c); break;
+        case 4: cv_rect(x, m + t, t, y + h - t - m - t, c); break;
+        case 5: cv_rect(x, y + t, t, h / 2 - t, c); break;
+        default: cv_rect(x + t, m, w - 2 * t, t, c); break;
+        }
+    }
+}
+
+/* a value in seven segments as far as it is a number (digits, - + . /), the rest (a unit) in S after it */
+static int32_t seg_text(int32_t x, int32_t y, int32_t h, const char *s, uint16_t on)
+{
+    const uint16_t ghost = ux_mix(T_BG, T_THEME, 10);
+    int32_t w = h / 2 + 1;
+    for (; *s; s++) {
+        char ch = *s;
+        if (ch >= '0' && ch <= '9') {
+            seg_digit(x, y, h, SEG7[ch - '0'], on, ghost);
+            x += w + 3;
+        } else if (ch == '-' || ch == '+') {
+            seg_digit(x, y, h, 0x40, on, ghost);
+            if (ch == '+')
+                cv_rect(x + w / 2 - 1, y + h / 4 + 1, 2, h / 2 - 1, on);
+            x += w + 3;
+        } else if (ch == '.') {
+            cv_rect(x - 2, y + h - 3, 3, 3, on);
+            x += 3;
+        } else if (ch == '/') {
+            int32_t yy;
+            for (yy = 0; yy < h; yy++)
+                cv_rect(x + (h - yy) * 6 / h, y + yy, 2, 1, on);
+            x += 10;
+        } else if (ch == ' ') {
+            x += 4;
+        } else {
+            x = cv_text(x + 1, y + h - AF_S_CAP_H - AF_S_CAP_Y, &AF_S, s, on);
+            break;
+        }
+    }
+    return x;
+}
+static int seg_able(const char *s) { return *s >= '0' && *s <= '9' ? 1 : (*s == '-' || *s == '+') && s[1] >= '0' && s[1] <= '9'; }
+
 static void wheel_page(const ui_model_t *m)
 {
     static const char *const NAME[UI_W_MODES] = { "DECK", "CLOUD", "ECHO", "MORPH", "SLICE" };
+    if (cv_oy == 0) {                                         /* (the first strip: a new frame) */
+        glow_frame++;
+        glow_lut_make();
+    }
+    static const char *const ANN[UI_W_MODES] = { "D", "C", "E", "M", "S" };
     char b[8];
     int32_t x, i;
     wheel_band(m);
-    /* the header, in the column: the tape's state, the tempo, the beat */
-    icon_in(4, 0, 16, HEAD_H, LOOP_IC[m->loop_state], 16, m->loop_state == UI_LOOP_EMPTY ? T_DIM : loop_colour(m->loop_state), T_BG);
+    /* the header, in the column: the tape's state, the tempo in segments, the beat */
+    icon_in(3, 0, 16, HEAD_H, LOOP_IC[m->loop_state], 16, m->loop_state == UI_LOOP_EMPTY ? T_DIM : loop_colour(m->loop_state), T_BG);
     put_u(b, (m->bpm10 + 5u) / 10u);
-    x = cv_text(24, CAP_IN(M, HEAD_H), &AF_M, b, T_TEXT) + 5;
+    x = seg_text(22, 5, 14, b, T_TEXT) + 3;
     for (i = 0; i < 4; i++) {
-        uint16_t c = i == m->beat ? ux_mix(T_ACCENT, T_DIM, m->beat_frac * 100 / 255) : T_RAISE;
-        cv_rrect(x + i * 6, HEAD_H / 2 - 2, 4, 4, -2, c, T_BG);
+        uint16_t c = i == m->beat ? ux_mix(T_ACCENT, T_DIM, m->beat_frac * 100 / 255) : ux_mix(T_BG, T_THEME, 12);
+        cv_rect(x + i * 5, HEAD_H / 2 - 1, 3, 3, c);
     }
-    if (m->hold_to) {                                         /* a hold under way: where it leads */
-        cv_rect(0, HEAD_H - 3, WCOL, 2, T_RAISE);
-        cv_rect(0, HEAD_H - 3, WCOL * m->hold_frac / 255, 2, T_THEME);
+    cv_rect(3, HEAD_H + 1, WCOL - 8, 1, ux_mix(T_BG, T_THEME, 40));   /* the faceplate's double rule */
+    cv_rect(3, HEAD_H + 3, WCOL - 8, 1, ux_mix(T_BG, T_THEME, 20));
+    if (m->hold_to)
+        cv_rect(3, HEAD_H + 1, (WCOL - 8) * m->hold_frac / 255, 3, T_ACCENT);
+    /* the annunciators: D C E M S, the mode's lit */
+    for (i = 0; i < UI_W_MODES; i++) {
+        int32_t bx = 3 + i * 16, on = i == m->wmode;
+        if (on)
+            cv_rect(bx, 31, 14, 14, T_THEME);
+        else
+            cv_frame(bx, 31, 14, 14, ux_mix(T_BG, T_THEME, 18));
+        cv_text_in(bx, 31 + CAP_IN(S, 14), 14, &AF_S, ANN[i], on ? T_INK : ux_mix(T_BG, T_THEME, 30), on ? T_THEME : T_BG);
     }
-    /* the modes: five pips, the one in use lit */
-    for (i = 0; i < UI_W_MODES; i++)
-        cv_rrect(6 + i * 12, 32, 9, 4, -2, i == m->wmode ? T_THEME : T_RAISE, T_BG);
-    cv_text_fit(6, 42, &AF_M, NAME[m->wmode % UI_W_MODES], T_THEME, T_BG, WCOL - 8);
+    cv_text_fit(4, 52, &AF_M, NAME[m->wmode % UI_W_MODES], T_THEME, T_BG, WCOL - 8);
     if (m->wlabel)
-        cv_text_fit(6, 70, &AF_S, m->wlabel, T_MID, T_BG, WCOL - 8);
-    cv_text_fit(6, 86, &AF_M, m->hold_to ? m->hold_to : m->wvalue, m->wflags & UI_WF_DRY ? T_DIM : T_TEXT, T_BG, WCOL - 6);
-    if (m->wnote)
-        cv_text_fit(6, 112, &AF_S, m->wnote, m->wflags & UI_WF_LIT ? T_ACCENT : T_MID, T_BG, WCOL - 8);
-    /* the tape, small: the loop's length and where it is */
-    if (m->loop_state != UI_LOOP_EMPTY) {
-        int32_t w = WCOL - 12, p = (int32_t)((uint32_t)m->loop_pos * (uint32_t)w >> 16);
-        for (i = 0; i < w; i++) {
-            uint32_t bn = (uint32_t)i * UI_WAVE / (uint32_t)w;
-            int32_t a = bn < m->wave_n ? m->wave[bn] * 9 / 255 : 0;
-            cv_rect(6 + i, 140 - a, 1, 2 * a + 1, i < p ? T_THEME : T_DIM);
-        }
-        cv_rect(6 + p, 128, 1, 25, loop_colour(m->loop_state));
-    } else {
-        cv_text_fit(6, 134, &AF_S, "NO LOOP", T_DIM, T_BG, WCOL - 8);
+        cv_text_fit(4, 76, &AF_S, m->wlabel, T_MID, T_BG, WCOL - 8);
+    {
+        const char *v = m->hold_to ? m->hold_to : m->wvalue;
+        uint16_t c = m->wflags & UI_WF_DRY ? T_DIM : T_TEXT;
+        if (seg_able(v))
+            seg_text(4, 92, 20, v, c);
+        else
+            cv_text_fit(4, 95, &AF_M, v, c, T_BG, WCOL - 6);
     }
-    for (i = 0; i < 2; i++)                                    /* two hints down the column */
+    if (m->wnote)
+        cv_text_fit(4, 118, &AF_S, m->wnote, m->wflags & UI_WF_LIT ? T_ACCENT : T_MID, T_BG, WCOL - 8);
+    /* the tape: a level meter of the loop, segment by segment, and where it is */
+    if (m->loop_state != UI_LOOP_EMPTY) {
+        int32_t n = 20, p = (int32_t)((uint32_t)m->loop_pos * (uint32_t)n >> 16);
+        for (i = 0; i < n; i++) {
+            uint32_t bn = (uint32_t)i * UI_WAVE / (uint32_t)n;
+            int32_t a = bn < m->wave_n ? m->wave[bn] * 5 / 200 : 0, j;
+            for (j = 0; j < 5; j++)
+                cv_rect(4 + i * 4, 150 - j * 4, 3, 3, j < a ? (i == p ? T_ACCENT : i < p ? T_THEME : ux_mix(T_BG, T_THEME, 40))
+                                                           : ux_mix(T_BG, T_THEME, 9));
+        }
+    } else {
+        cv_text_fit(4, 140, &AF_S, "NO LOOP", T_DIM, T_BG, WCOL - 8);
+    }
+    for (i = 0; i < 2; i++)
         if (m->whint[i])
-            cv_key_hint(6, 166 + i * 20, KEY_KC[m->whint_key[i] % sizeof KEY_KC], m->whint[i], 1, T_BG);
+            cv_key_hint(4, 168 + i * 19, KEY_KC[m->whint_key[i] % sizeof KEY_KC], m->whint[i], 1, T_BG);
     if (m->toast && m->toast[0])
-        cv_text_fit(6, 212, &AF_S, m->toast, T_ACCENT, T_BG, WCOL - 8);
+        cv_text_fit(4, 213, &AF_S, m->toast, T_ACCENT, T_BG, WCOL - 8);
 }
+
 
 static void draw_screen(const ui_model_t *m)
 {
