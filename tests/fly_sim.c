@@ -202,7 +202,7 @@ int main(int argc, char **argv)
     run(1500);
     shot("24_echo_space");
 
-    /* MORPH: the four scenes */
+    /* MORPH: the scenes */
     tap(APP_K_DN);
     run(300);
     turn(-14, 500);
@@ -211,8 +211,10 @@ int main(int argc, char **argv)
     turn(24, 500);
     run(800);
     shot("31_morph_dj_hp");
-    for (int s = 0; s < 3; s++) {
-        static const char *const N[3] = { "32_morph_melt", "33_morph_crystal", "34_morph_talk" };
+    for (int s = 0; s < 9; s++) {
+        static const char *const N[9] = { "32_morph_melt", "33_morph_crystal", "34_morph_talk", "36_morph_jet",
+                                          "37_morph_crush", "38_morph_ring", "39_morph_wah", "3a_morph_sub",
+                                          "3b_morph_swirl" };
         keys |= APP_K_SEL;
         run(300);
         turn(2, 100);

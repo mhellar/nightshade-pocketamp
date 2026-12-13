@@ -11,7 +11,8 @@
  *          flick throws grains into the shimmer; PUSH hold + spin = the cloud's pitch, -12 .. +12 st
  *   ECHO   a tape echo on everything: spin = its time (the echoes bend as it moves, then settle on the beat),
  *          PUSH hold = DUB THROW (runaway feedback), HOME + spin = the space (reverb)
- *   MORPH  four one-knob scenes (DJ FILTER, TAPE MELT, CRYSTAL, TALK BOX): spin = the amount, PUSH tap = dry,
+ *   MORPH  ten one-knob scenes (DJ FILTER, TAPE MELT, CRYSTAL, TALK BOX, JET, CRUSH, RING MOD, WAH, SUB QUAKE,
+ *          SWIRL): spin = the amount, PUSH tap = dry,
  *          PUSH hold = full on, PUSH hold + spin = the scene
  *   SLICE  the loop cut at its hits: every wheel click plays the next one (back: the one before, backwards); PUSH
  *          hold = ratchet (1/16, then 1/32), PUSH hold + spin = varispeed -2x .. +2x
@@ -45,8 +46,9 @@
 #define FLICK 28                 /* detents a second: a flick (CLOUD's shimmer) */
 
 enum { M_DECK, M_CLOUD, M_ECHO, M_MORPH, M_SLICE, M_COUNT };
-enum { S_DJ, S_MELT, S_CRYSTAL, S_TALK, S_COUNT };
-static const char *const SCENE[S_COUNT] = { "DJ FILTER", "TAPE MELT", "CRYSTAL", "TALK BOX" };
+enum { S_DJ, S_MELT, S_CRYSTAL, S_TALK, S_JET, S_CRUSH, S_RING, S_WAH, S_SUB, S_SWIRL, S_COUNT };
+static const char *const SCENE[S_COUNT] = { "DJ FILTER", "TAPE MELT", "CRYSTAL", "TALK BOX", "JET", "CRUSH",
+                                           "RING MOD", "WAH", "SUB QUAKE", "SWIRL" };
 
 /* ------------------------------------------------------------- state --- */
 
@@ -428,7 +430,8 @@ static void cloud_freeze(int on)
 static void morph_off(void)
 {
     static const uint8_t ALL[] = { PD_P_LOWPASS, PD_P_HIGHPASS, PD_P_WIDE, PD_P_LOFI, PD_P_REVERB, PD_P_SHIMMER,
-                                   PD_P_CHORUS, PD_P_VOWEL, PD_P_DRIVE };
+                                   PD_P_CHORUS, PD_P_VOWEL, PD_P_DRIVE, PD_P_FLANGER, PD_P_PHASER, PD_P_CRUSH,
+                                   PD_P_DECIMATE, PD_P_RING, PD_P_WAH, PD_P_SUB, PD_P_AUTOPAN };
     for (unsigned i = 0; i < sizeof ALL; i++) {
         p_on(ALL[i], 0);
         p_drive(ALL[i], -1);
@@ -478,6 +481,58 @@ static void morph_apply(void)
         p_amt(PD_P_VOWEL, v);
         p_on(PD_P_DRIVE, 1);
         p_drive(PD_P_DRIVE, 5000);
+        break;
+    case S_JET:                                              /* the flanger's sweep, feedback up with the wheel, wide */
+        if (v > 600) {
+            p_on(PD_P_FLANGER, 1);
+            p_drive(PD_P_FLANGER, v * 3 / 4);                /* (full feedback rings 4 dB over the dry) */
+            p_on(PD_P_WIDE, 1);
+            p_drive(PD_P_WIDE, v / 2);
+        }
+        break;
+    case S_CRUSH:                                            /* bits off, then the sample rate, a little drive */
+        if (v > 600) {
+            p_on(PD_P_CRUSH, 1);
+            p_drive(PD_P_CRUSH, v);
+            if (v > 12000) {
+                p_on(PD_P_DECIMATE, 1);
+                p_drive(PD_P_DECIMATE, (v - 12000) * 32 / 21);
+            }
+            p_on(PD_P_DRIVE, 1);
+            p_drive(PD_P_DRIVE, v / 10);
+        }
+        break;
+    case S_RING:                                             /* the wheel is the ring's pitch: 30 Hz wobble .. bells */
+        if (v > 600) {
+            p_on(PD_P_RING, 1);
+            p_drive(PD_P_RING, v);
+            p_on(PD_P_CHORUS, 1);
+            p_drive(PD_P_CHORUS, 6000);
+        }
+        break;
+    case S_WAH:                                              /* the wheel is the pedal, heel to toe */
+        p_on(PD_P_WAH, 1);
+        p_amt(PD_P_WAH, v);
+        p_on(PD_P_DRIVE, 1);
+        p_drive(PD_P_DRIVE, 4000);
+        break;
+    case S_SUB:                                              /* an octave under, then pushed into drive */
+        if (v > 600) {
+            p_on(PD_P_SUB, 1);
+            p_drive(PD_P_SUB, v * 5 / 8);                    /* (all of it: 9 dB over the dry) */
+            p_on(PD_P_DRIVE, 1);
+            p_drive(PD_P_DRIVE, v / 6);
+        }
+        break;
+    case S_SWIRL:                                            /* a phaser and the sound circling the head */
+        if (v > 600) {
+            p_on(PD_P_PHASER, 1);
+            p_drive(PD_P_PHASER, v);
+            p_on(PD_P_AUTOPAN, 1);
+            p_drive(PD_P_AUTOPAN, v / 2);
+            p_on(PD_P_WIDE, 1);
+            p_drive(PD_P_WIDE, 16000);
+        }
         break;
     default:
         break;
@@ -1080,7 +1135,9 @@ static void fill_wheel(uint32_t now)
         else if (fw.scene == S_TALK) {
             static const char *const VOW[5] = { "U", "O", "A", "E", "I" };
             put_s(v, VOW[clampi(m * 5 / 32768, 0, 4)]);
-        } else
+        } else if (fw.scene == S_WAH)
+            pd_punch_value_text(PD_P_WAH, m, v);
+        else
             put_s(put_u(v, pct(m)), "%");
         if (fw.scene == S_DJ && !fw.dry && m >= -1200 && m <= 1200)
             put_s(v, "CENTER");
@@ -1311,6 +1368,8 @@ void app_init(uint32_t palette)
     fw.morph[S_MELT] = 18000;
     fw.morph[S_CRYSTAL] = 18000;
     fw.morph[S_TALK] = 16384;
+    fw.morph[S_JET] = fw.morph[S_CRUSH] = fw.morph[S_RING] = fw.morph[S_SUB] = fw.morph[S_SWIRL] = 16000;
+    fw.morph[S_WAH] = 12000;
     fw.mode = M_DECK;
     for (i = 0; i < ui_palette_count(); i++) {               /* PURPLE: the wheel's hub (was ROTOR, the orange one) */
         const char *n = ui_palette_name(i), *c = "PURPLE";
