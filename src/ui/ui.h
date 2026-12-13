@@ -121,6 +121,7 @@ typedef struct {
     /* the show: the power-on ignition (0 done, 1 .. 255 how far), a hit in the sound this frame (0 none, its
      * strength), the wheel's direction (+1 / -1), its speed (RPM x 10, for the tachometer), left alone (the radar) */
     uint8_t wintro, wpulse, widle;
+    uint8_t wlook;                     /* the look: 0 VFD (segments), 1 ORBIT (the radial HUD) */
     int8_t wdir;
     uint16_t wrpm10;
 } ui_model_t;

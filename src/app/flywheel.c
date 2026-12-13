@@ -63,15 +63,16 @@ static volatile uint16_t peak_in, peak_out;
 static volatile uint32_t clock_s;           /* samples since start */
 
 /* the drawer's rows */
-enum { D_AMP, D_WEAR, D_EVOLVE, D_DROP, D_TEMPO, D_DEMO, D_GAIN, D_COLOR, D_VERSION, D_ROWS };
+enum { D_AMP, D_WEAR, D_EVOLVE, D_DROP, D_TEMPO, D_DEMO, D_GAIN, D_LOOK, D_COLOR, D_VERSION, D_ROWS };
 static const char *const DRAWER_LABEL[D_ROWS] = { "AMP", "TAPE WEAR", "EVOLVE", "DROP", "TEMPO", "DEMO BEAT",
-                                                  "INPUT GAIN", "COLOR", "VERSION" };
+                                                  "INPUT GAIN", "LOOK", "COLOR", "VERSION" };
+static const char *const LOOK_NAME[] = { "ORBIT", "VFD 89" };
 static const char *const AMP_NAME[PD_AMP_MODELS] = { "OFF", "CLEAN", "CRUNCH", "LEAD" };
 static const char *const COLOR_NAME[] = { "ROTOR", "VFD 89", "NUCLEAR", "AMBER", "ICE", "MONO" };
 #define NCOLORS (sizeof COLOR_NAME / sizeof COLOR_NAME[0])
 
 static struct {
-    uint8_t mode, drawer, drow;
+    uint8_t mode, drawer, drow, look;
     int32_t master;
     uint32_t bpm10, loop_len, loop_beats;
     uint8_t amp_model, wear, evolve, drop, demo, color;
@@ -687,6 +688,10 @@ static void drawer_adjust(int32_t det)
         fw.gain = clampi(fw.gain + det * 256, 1024, 32767);
         node_set(&eng.buffer, PD_IN_GAIN, fw.gain);
         break;
+    case D_LOOK:
+        fw.look ^= 1u;
+        ui_redraw_all();
+        break;
     case D_COLOR: {
         fw.color = (uint8_t)((fw.color + NCOLORS + (unsigned)(dir > 0 ? 1 : NCOLORS - 1)) % NCOLORS);
         for (uint32_t i = 0; i < ui_palette_count(); i++) {
@@ -1156,6 +1161,7 @@ static void fill_drawer(void)
         *p++ = (char)('0' + ((uint32_t)fw.gain % 4096u) * 10u / 4096u);
         put_s(p, "X");
     }
+    put_s(mdl.rows[D_LOOK].value, LOOK_NAME[fw.look & 1u]);
     put_s(mdl.rows[D_COLOR].value, COLOR_NAME[fw.color]);
     mdl.rows[D_COLOR].kind = UI_ROW_COLOR;
     put_s(mdl.rows[D_VERSION].value, PENDEL_VERSION);
@@ -1223,6 +1229,7 @@ void app_frame(uint32_t now)
         fill_wheel(now);
     if (!fw.intro_t)
         fw.intro_t = now ? now : 1u;
+    mdl.wlook = (fw.look & 1u) == 0u;                       /* ORBIT first */
     mdl.wintro = 0;
     if (fw.intro_on && now - fw.intro_t < INTRO_MS)
         mdl.wintro = (uint8_t)(1u + (now - fw.intro_t) * 254u / INTRO_MS);

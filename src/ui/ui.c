@@ -1219,6 +1219,348 @@ static int32_t seg_text(int32_t x, int32_t y, int32_t h, const char *s, uint16_t
 }
 static int seg_able(const char *s) { return *s >= '0' && *s <= '9' ? 1 : (*s == '-' || *s == '+') && s[1] >= '0' && s[1] <= '9'; }
 
+/* --------------------------------------------------------------- ORBIT --- */
+/* The second look (LOOK in the drawer): a radial HUD. A segmented core ring at the band's inner edge, circuit
+ * branches grown out of it and turning with the wheel (the record's peaks, the grains, the slices), a thick gauge arc
+ * on a tick scale fixed to the glass, a diamond needle; in the column, the modes as a chain of nodes, the name big,
+ * its label boxed. The show (waves, sparks, scanner) still glows through it. */
+#define OB_CORE0 148
+#define OB_CORE1 160
+#define OB_TREE0 166
+#define OB_TREE1 206
+#define OB_GA0 226
+#define OB_GA1 234
+#define OB_SC0 240
+#define OB_G0 (-4600)                                        /* the gauge, from the needle: -4600 .. +5600 */
+#define OB_GSPAN 10200
+enum { OC_TRACK, OC_LINE, OC_NODE, OC_LIT, OC_HOT, OC_CORE, OC_CORE_LIT, OC_GAUGE, OC_TICK, OC_N };
+static uint16_t ob_c[OC_N], ob_haze[24];
+static uint32_t ob_pulse, ob_needle_a;
+static int32_t ob_frac, ob_fill0, ob_amt;
+
+static uint32_t ob_hash(uint32_t x)
+{
+    x *= 2654435761u;
+    x ^= x >> 15;
+    x *= 2246822519u;
+    return x ^ (x >> 13);
+}
+
+static void orbit_frame(const ui_model_t *m)
+{
+    int32_t i;
+    ob_c[OC_TRACK] = swap16(ux_mix(T_BG, T_THEME, 18));
+    ob_c[OC_LINE] = swap16(ux_mix(T_BG, T_THEME, 42));
+    ob_c[OC_NODE] = swap16(ux_mix(T_BG, T_THEME, 72));
+    ob_c[OC_LIT] = swap16(T_THEME);
+    ob_c[OC_HOT] = swap16(T_ACCENT);
+    ob_c[OC_CORE] = swap16(ux_mix(T_BG, T_THEME, 26));
+    ob_c[OC_CORE_LIT] = swap16(T_THEME);
+    ob_c[OC_GAUGE] = swap16(T_TEXT);
+    ob_c[OC_TICK] = swap16(ux_mix(T_BG, T_TEXT, 45));
+    ob_pulse = m->wpulse ? 255u : ob_pulse * 13u / 16u;      /* the halo swells on a hit */
+    for (i = 0; i < 24; i++)
+        ob_haze[i] = swap16(ux_mix(T_BG, T_THEME, (24 - i) * (5 + (int32_t)ob_pulse / 18) / 24));
+    ob_needle_a = (WNEEDLE - m->wangle) & 0xFFFFu;
+    ob_fill0 = 0;
+    if (m->wmode == UI_W_DECK)
+        ob_frac = m->wrpm10 >= 780u ? 65536 : (int32_t)m->wrpm10 * 65536 / 780;   /* a tachometer, 0 .. 78 */
+    else if (m->wmode == UI_W_SLICE)
+        ob_frac = (int32_t)(m->wslice + 1u) * 65536 / (m->wnslice ? m->wnslice : 16);
+    else if (m->wflags & UI_WF_BIPOLAR) {
+        ob_fill0 = 32768;
+        ob_frac = 32768 + m->wgauge;
+    } else
+        ob_frac = m->wgauge * 2;
+    if (ob_frac < 0)
+        ob_frac = 0;
+    if (ob_frac > 65536)
+        ob_frac = 65536;
+    ob_amt = ob_fill0 ? (ob_frac > 32768 ? ob_frac - 32768 : 32768 - ob_frac) * 2 : ob_frac;
+}
+
+/* the circuit: a branch per 1/24 of the wheel (SLICE: per slice), a trunk out of the core, an elbow, a run out to its
+ * node; pxa = the wheel's units per pixel at radius r */
+static int ob_tree(const ui_model_t *m, int32_t r, uint32_t a, int32_t pxa)
+{
+    const uint32_t nb = m->wmode == UI_W_SLICE && m->wnslice ? m->wnslice : 36u, bw = 65536u / nb;
+    const uint32_t b = (a / bw) % nb, h = ob_hash(b * 7u + m->wmode * 131u);
+    const int32_t off = (int32_t)(a % bw) - (int32_t)bw / 2;
+    int32_t len1, r1, r2, d, dr, dt, d2, ao, ad;
+    int lv = OC_LINE, node = OC_NODE, fill = 0;
+    if ((m->wmode == UI_W_DECK || m->wmode == UI_W_CLOUD) && m->wave_n) {
+        uint32_t wb = b * UI_WAVE / nb;
+        len1 = 4 + (wb < m->wave_n ? m->wave[wb] * 22 / 200 : 0);   /* the record's peaks set the trunks */
+    } else
+        len1 = 4 + (int32_t)(h % 20u);
+    r1 = OB_TREE0 + len1;
+    d = (int32_t)bw * (int32_t)(3u + (h >> 3) % 4u) / 16;
+    if (h & 1u)
+        d = -d;
+    if ((h >> 10) % 3u == 0u)
+        d = 0;                                               /* a straight one */
+    r2 = r1 + 8 + (int32_t)((h >> 6) % 14u);
+    if (r2 > OB_TREE1)
+        r2 = OB_TREE1;
+    if (r1 > r2 - 6)
+        r1 = r2 - 6;
+    switch (m->wmode) {
+    case UI_W_DECK:
+        if (b == (ob_needle_a / bw) % nb)
+            lv = node = OC_HOT, fill = 1;
+        break;
+    case UI_W_CLOUD:
+        if (m->wflags & UI_WF_LIT) {
+            lv = OC_LIT;
+            node = (ob_hash(b + (m->wphase >> 11)) & 3u) == 0u ? OC_HOT : OC_LIT;
+            fill = node == OC_HOT;
+        }
+        break;
+    case UI_W_MORPH:
+        if (!(m->wflags & UI_WF_DRY) && (int32_t)((h >> 16) & 0xFFu) < ob_amt >> 8)
+            lv = node = OC_LIT, fill = 1;
+        break;
+    case UI_W_SLICE:
+        if (b == m->wslice)
+            lv = node = OC_HOT, fill = 2;
+        else if (b & 1u)
+            lv = OC_TRACK;
+        break;
+    default:
+        break;
+    }
+    if ((m->wflags & UI_WF_HOT) && lv == OC_LINE)
+        lv = OC_NODE;
+    dr = r - r2;                                             /* the node: a ring, filled when lit */
+    dt = (off - d) * 16 / pxa;
+    d2 = dr * dr * 256 + dt * dt;
+    if (fill == 2 && d2 <= 26 * 256)
+        return node;
+    if (d2 <= 12 * 256)
+        return d2 >= 5 * 256 || fill ? node : -1;
+    if (d) {                                                 /* the elbow's dot */
+        dr = r - r1;
+        dt = off * 16 / pxa;
+        if (dr * dr * 256 + dt * dt <= 2 * 256)
+            return node;
+    }
+    ao = off < 0 ? -off : off;
+    ad = off - d < 0 ? d - off : off - d;
+    if (r <= r1 && ao * 2 <= pxa)
+        return lv;                                           /* the trunk */
+    if (d && r == r1 && (d > 0 ? off >= 0 && off <= d : off <= 0 && off >= d))
+        return lv;                                           /* the elbow */
+    if (r > r1 && r < r2 - 3 && ad * 2 <= pxa)
+        return lv;                                           /* out to the node */
+    return -1;
+}
+
+/* ECHO: dashed rings riding out, a ring an echo, and the reel's dotted spokes */
+static int ob_echo(const ui_model_t *m, int32_t r, uint32_t a, int32_t pxa)
+{
+    const int32_t sp = 7 + m->wgauge / 3500, ph = (int32_t)(m->wphase >> 10) % sp;
+    if ((r - OB_TREE0 + sp - ph) % sp == 0) {
+        int32_t k = (r - OB_TREE0) / sp;
+        if ((a / (uint32_t)(pxa * 4)) % 3u == 0u)
+            return -1;
+        return k < (m->wflags & UI_WF_LIT ? 5 : 1) ? OC_LIT : OC_LINE;
+    }
+    if ((a % 4096u) * 2u <= (uint32_t)pxa && (r & 1))
+        return OC_TRACK;
+    return -1;
+}
+
+static void orbit_band(const ui_model_t *m)
+{
+    int32_t y0 = HEAD_H, y1 = H, y;
+    const int32_t lim = m->wintro && m->wintro < 170 ? WR0 + (WR1 - WR0) * m->wintro / 170 : WR1;
+    const int32_t ge = OB_G0 + ob_frac * OB_GSPAN / 65536;
+    const int32_t lo = ob_fill0 < ob_frac ? ob_fill0 : ob_frac, hi = ob_fill0 < ob_frac ? ob_frac : ob_fill0;
+    strip_rows(&y0, &y1);
+    for (y = y0; y < y1; y++) {
+        const int32_t dy = y - UI_WHEEL_CY;
+        int32_t x = WCOL, r, dx = x - UI_WHEEL_CX, r2, pxa = 64, last_r = -1;
+        uint16_t *row = &cv_px[(uint32_t)(y + cv_oy) * cv_w];
+        r = (int32_t)isqrt((uint32_t)(dx * dx + dy * dy));
+        for (; x < W; x++, dx++) {
+            int c = -1;
+            r2 = dx * dx + dy * dy;
+            while (r > 0 && r * r > r2)
+                r--;
+            if (r < WR0 - 2 || r >= WR1)
+                continue;
+            if (r != last_r) {
+                pxa = 10430 / r;
+                last_r = r;
+            }
+            {
+                const uint32_t phi = wheel_angle(dx, dy), a = (phi - m->wangle) & 0xFFFFu;
+                const int32_t rel = (int32_t)(int16_t)(uint16_t)(phi - WNEEDLE), ga = rel - OB_G0;
+                if (r <= lim) {
+                    if (r >= OB_CORE0 && r < OB_CORE1) {                 /* the core ring, in segments */
+                        uint32_t n = m->wmode == UI_W_SLICE && m->wnslice ? m->wnslice : 16u, w = 65536u / n;
+                        uint32_t i = a / w;
+                        int lit = m->wmode == UI_W_SLICE ? i == m->wslice : i == ob_needle_a / w;
+                        if (a % w >= (uint32_t)pxa * 2u)
+                            c = lit ? OC_CORE_LIT : OC_CORE;
+                    } else if (r == OB_CORE0 - 2 || r == OB_TREE0 - 3) {
+                        c = OC_TRACK;
+                    } else if (r >= OB_TREE0 && r <= OB_TREE1) {
+                        c = m->wmode == UI_W_ECHO ? ob_echo(m, r, a, pxa) : ob_tree(m, r, a, pxa);
+                    } else if (r >= OB_GA0 && r < OB_GA1 && ga >= 0 && ga <= OB_GSPAN) {   /* the gauge */
+                        int32_t v = ga * 65536 / OB_GSPAN;
+                        if (v >= lo && v <= hi) {
+                            if (ga % (OB_GSPAN / 26) >= pxa)
+                                c = OC_GAUGE;
+                        } else if (r == (OB_GA0 + OB_GA1) / 2 && ((ga / pxa) & 3) == 0) {
+                            c = OC_TRACK;
+                        }
+                    } else if (r >= OB_SC0 && r < OB_SC0 + 8 && ga >= 0 && ga <= OB_GSPAN) {   /* its scale */
+                        int32_t st = OB_GSPAN / 26, n = ga / st;
+                        if (ga % st < pxa && r < OB_SC0 + (n % 5 == 0 ? 8 : 3))
+                            c = OC_TICK;
+                        else if (r == OB_SC0)
+                            c = OC_TRACK;
+                    }
+                    {   /* the gauge's end cap */
+                        int32_t e = rel - ge;
+                        if (r >= OB_GA0 - 4 && r < OB_GA1 + 4 && (e < 0 ? -e : e) <= pxa && ob_frac != ob_fill0)
+                            c = OC_HOT;
+                    }
+                    if (r >= OB_CORE1 && (rel < 0 ? -rel : rel) * 2 <= pxa && (r < 236 || r > 252))
+                        c = OC_HOT;                                      /* the needle */
+                    {   /* its diamond, in a ring */
+                        int32_t dr = r - 244, dt = rel * 16 / pxa;
+                        int32_t ad = (dr < 0 ? -dr : dr) * 16 + (dt < 0 ? -dt : dt), d2 = dr * dr * 256 + dt * dt;
+                        if (ad <= 4 * 16)
+                            c = OC_HOT;
+                        else if (d2 >= 36 * 256 && d2 <= 50 * 256)
+                            c = OC_LIT;
+                    }
+                }
+                if (c >= 0) {
+                    row[x] = ob_c[c];
+                } else {
+                    int32_t ri = (r - WR0) / CELL_R;
+                    uint32_t fc = phi / CELL_A;
+                    if (r >= WR0 && ri < NROWS && glow[ri][fc] > 8u &&      /* the show, as a wireframe of its cells */
+                        ((r - WR0) % CELL_R == 0 || phi % CELL_A < (uint32_t)pxa))
+                        row[x] = glow_px(glow_step(ri, fc, C_OFF), 0);
+                    else if (r >= OB_CORE1 && r < OB_CORE1 + 48)
+                        row[x] = ob_haze[(r - OB_CORE1) / 2];
+                }
+            }
+        }
+    }
+}
+
+static void orbit_dot(int32_t cx, int32_t cy, int32_t rad, uint16_t ring, uint16_t fill)
+{
+    int32_t i, j, o = rad * rad + rad, in = (rad - 1) * (rad - 1) + (rad - 1);
+    for (j = -rad; j <= rad; j++)
+        for (i = -rad; i <= rad; i++) {
+            int32_t d = i * i + j * j;
+            if (d <= o)
+                cv_rect(cx + i, cy + j, 1, 1, d >= in ? ring : fill);
+        }
+}
+
+/* the column, ORBIT's way */
+static void orbit_column(const ui_model_t *m)
+{
+    static const char *const NAME[UI_W_MODES] = { "DECK", "CLOUD", "ECHO", "MORPH", "SLICE" };
+    const uint16_t track = ux_mix(T_BG, T_THEME, 35);
+    char b[12];
+    int32_t x, i;
+    icon_in(3, 0, 16, HEAD_H, LOOP_IC[m->loop_state], 16, m->loop_state == UI_LOOP_EMPTY ? T_DIM : loop_colour(m->loop_state), T_BG);
+    put_u(b, (m->bpm10 + 5u) / 10u);
+    x = cv_text(22, 2, &AF_M, b, T_TEXT);
+    x = cv_text(x + 3, 7, &AF_S, "BPM", T_MID);
+    for (i = 0; i < 4; i++)
+        orbit_dot(x + 6 + i * 7, 12, 2, i == m->beat ? T_ACCENT : track, i == m->beat ? T_ACCENT : T_BG);
+    cv_rect(3, HEAD_H + 1, WCOL - 8, 1, track);
+    if (m->hold_to)
+        cv_rect(3, HEAD_H + 1, (WCOL - 8) * m->hold_frac / 255, 2, T_ACCENT);
+    cv_rect(8, 38, 4 * 17, 1, track);                        /* the modes, a chain of nodes */
+    for (i = 0; i < UI_W_MODES; i++) {
+        if (i == m->wmode) {
+            orbit_dot(8 + i * 17, 38, 5, T_THEME, T_BG);
+            orbit_dot(8 + i * 17, 38, 2, T_ACCENT, T_ACCENT);
+        } else {
+            orbit_dot(8 + i * 17, 38, 3, i < m->wmode ? T_THEME : track, T_BG);
+        }
+    }
+    {
+        const char *nm = NAME[m->wmode % UI_W_MODES];
+        if (text_w(&AF_L, nm) <= WCOL - 4)
+            cv_text(2, 44, &AF_L, nm, T_TEXT);
+        else
+            cv_text_fit(3, 52, &AF_M, nm, T_TEXT, T_BG, WCOL - 6);
+    }
+    if (m->wlabel) {                                         /* the label, boxed */
+        int32_t w = text_w(&AF_S, m->wlabel) + 7;
+        if (w > WCOL - 4)
+            w = WCOL - 4;
+        cv_rect(3, 76, w, 15, T_THEME);
+        cv_text_fit(6, 77, &AF_S, m->wlabel, T_INK, T_THEME, w - 6);
+    }
+    {   /* the value: its number big, its unit small */
+        const char *v = m->hold_to ? m->hold_to : m->wvalue;
+        const uint16_t c = m->wflags & UI_WF_DRY ? T_DIM : T_THEME;
+        uint32_t n = 0;
+        while (v[n] && n < sizeof b - 1u && ((v[n] >= '0' && v[n] <= '9') || v[n] == '-' || v[n] == '+' || v[n] == '.' || v[n] == '/'))
+            b[n] = v[n], n++;
+        b[n] = 0;
+        if (n && text_w(&AF_L, b) <= WCOL - 20) {
+            x = cv_text(2, 92, &AF_L, b, c);
+            while (v[n] == ' ')
+                n++;
+            if (v[n])
+                cv_text_fit(x + 3, 107, &AF_S, v + n, T_MID, T_BG, WCOL - 4 - x);
+        } else {
+            cv_text_fit(3, 98, &AF_M, v, c, T_BG, WCOL - 6);
+        }
+    }
+    if (m->wnote) {
+        orbit_dot(7, 133, 2, m->wflags & UI_WF_LIT ? T_ACCENT : track, m->wflags & UI_WF_LIT ? T_ACCENT : T_BG);
+        cv_text_fit(13, 126, &AF_S, m->wnote, m->wflags & UI_WF_LIT ? T_ACCENT : T_MID, T_BG, WCOL - 16);
+    }
+    if (m->loop_state != UI_LOOP_EMPTY) {                    /* the tape: its peaks on a line, where it is */
+        int32_t p = (int32_t)((uint32_t)m->loop_pos * 40u >> 16);
+        cv_rect(4, 156, 80, 1, track);
+        for (i = 0; i < 40; i++) {
+            uint32_t bn = (uint32_t)i * UI_WAVE / 40u;
+            int32_t a = bn < m->wave_n ? m->wave[bn] * 10 / 200 : 0;
+            if (a)
+                cv_rect(4 + i * 2, 156 - a, 1, a, i < p ? T_THEME : track);
+        }
+        orbit_dot(4 + p * 2, 156, 3, T_ACCENT, T_BG);
+    } else {
+        cv_text_fit(4, 144, &AF_S, "NO LOOP", T_DIM, T_BG, WCOL - 8);
+    }
+    for (i = 0; i < 2; i++)
+        if (m->whint[i])
+            cv_key_hint(4, 168 + i * 19, KEY_KC[m->whint_key[i] % sizeof KEY_KC], m->whint[i], 1, T_BG);
+    if (m->toast && m->toast[0])
+        cv_text_fit(4, 213, &AF_S, m->toast, T_ACCENT, T_BG, WCOL - 8);
+    if (m->wmode == UI_W_DECK) {                             /* the tachometer's speeds, inside its arc */
+        cv_text_on(154, 202, &AF_S, "00", T_MID, T_BG);
+        cv_text_on(158, 114, &AF_S, "33", T_MID, T_BG);
+        cv_text_on(170, 84, &AF_S, "45", T_MID, T_BG);
+        cv_text_on(214, 30, &AF_S, "78", T_MID, T_BG);
+    }
+    {   /* the RPM, at the band's foot */
+        char r[8];
+        int32_t x0;
+        put_u(r, (m->wrpm10 + 5u) / 10u);
+        x0 = 236 - text_w(&AF_M, r);
+        cv_rect(x0 - 30, 212, 240 - (x0 - 30), 28, T_BG);
+        cv_rect(x0 - 28, 214, 236 - (x0 - 28), 1, track);
+        cv_text(x0 - 26, 222, &AF_S, "RPM", T_MID);
+        cv_text(x0, 217, &AF_M, r, m->wspeed > 2 ? T_ACCENT : T_TEXT);
+    }
+}
+
 static void wheel_page(const ui_model_t *m)
 {
     static const char *const NAME[UI_W_MODES] = { "DECK", "CLOUD", "ECHO", "MORPH", "SLICE" };
@@ -1226,12 +1568,16 @@ static void wheel_page(const ui_model_t *m)
         glow_frame++;
         glow_lut_make();
         fx_frame(m);
+        orbit_frame(m);
     }
     if (m->wintro) {                                          /* the ignition: the band, and the name typed in */
         static const char WORD[] = "FLYWHEEL";
         char t[9];
         int32_t n = m->wintro * 9 / 140, j;
-        wheel_band(m);
+        if (m->wlook)
+            orbit_band(m);
+        else
+            wheel_band(m);
         for (j = 0; j < 8 && j < n; j++)
             t[j] = WORD[j];
         t[j] = 0;
@@ -1248,6 +1594,11 @@ static void wheel_page(const ui_model_t *m)
     static const char *const ANN[UI_W_MODES] = { "D", "C", "E", "M", "S" };
     char b[8];
     int32_t x, i;
+    if (m->wlook) {
+        orbit_band(m);
+        orbit_column(m);
+        return;
+    }
     wheel_band(m);
     /* the header, in the column: the tape's state, the tempo in segments, the beat */
     icon_in(3, 0, 16, HEAD_H, LOOP_IC[m->loop_state], 16, m->loop_state == UI_LOOP_EMPTY ? T_DIM : loop_colour(m->loop_state), T_BG);
