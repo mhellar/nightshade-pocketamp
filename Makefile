@@ -17,7 +17,7 @@ CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-si
 DSP := src/dsp/pd_core.c src/dsp/pd_osc.c src/dsp/pd_modules.c src/dsp/pd_effects.c src/dsp/pd_rack.c src/dsp/pd_looper.c \
        src/dsp/pd_tuner.c src/dsp/pd_metro.c src/dsp/pd_deck.c src/dsp/pd_punch.c src/dsp/pd_bass.c src/dsp/pd_wob.c
 
-.PHONY: test wav ui sim clean deck punch bass wob fly
+.PHONY: test wav ui sim clean deck punch bass wob fly levels
 test: $(BUILD)/test_dsp
 	$(BUILD)/test_dsp
 
@@ -112,3 +112,10 @@ sim: sim/pendel.wasm
 
 clean:
 	rm -rf $(BUILD)
+
+# FLYWHEEL: each deck move's loudness against the loop (make levels, or make levels WAV=song.wav)
+$(BUILD)/deck_levels: $(DSP) tests/deck_levels.c $(wildcard src/dsp/*.h) $(BUILD)/pd_tables.h
+	$(CC) -std=gnu11 -O2 -Isrc/dsp -I$(BUILD) -o $@ $(DSP) tests/deck_levels.c -lm
+
+levels: $(BUILD)/deck_levels
+	$(BUILD)/deck_levels $(WAV)

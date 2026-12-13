@@ -196,6 +196,8 @@ typedef struct {
     volatile uint8_t rat_req, vari_on_req, gr_still;
     int32_t slice_seen;
     uint8_t rat_on, vari_on;
+    /* the hand's moves: their level (Q12, the set and the one sounding), the speed the last block ended on */
+    int32_t boost, boost_cur, rate_last;
 } deck_t;
 static int32_t wrapq(int32_t p, int32_t L)
 {
@@ -213,6 +215,19 @@ static int32_t shortest(int32_t d, int32_t L)   /* the shorter way round the loo
     else if (d < -L / 2)
         d += L;
     return d;
+}
+
+/* the hand's moves made up to the loop's level: the cuts, the turnarounds and the fader's gaps cost 1..4 dB of it */
+static const uint16_t BOOST_Q12[7] = { 4096, 4596, 5157, 5786, 6492, 7284, 8173 };   /* 0 .. +6 dB */
+
+/* a soft knee over 3/4 of full scale: the made-up level rounds off instead of clipping */
+static inline int32_t soft(int32_t x)
+{
+    const int32_t K = 24576, R = 32767 - K, a = x < 0 ? -x : x;
+    if (a <= K)
+        return x;
+    const int32_t e = a - K, y = K + e * R / (e + R);
+    return x < 0 ? -y : y;
 }
 
 static uint32_t rnd(deck_t *d, uint32_t n)
@@ -323,8 +338,9 @@ static void deck_reset(void *st)
     flush(d);
     d->len = 0;
     d->mode = PD_DK_OFF;
-    d->pos = d->rate = d->hand = d->fader = d->tame1 = d->tame2 = d->dcz = 0;
+    d->pos = d->rate = d->rate_last = d->hand = d->fader = d->tame1 = d->tame2 = d->dcz = 0;
     d->tame_k = 16384;
+    d->boost_cur = DK_ONE;
     d->pending = 0;
     d->cut = 0;
     if (d->looper)
@@ -346,6 +362,7 @@ static void deck_init(void *st, void *mem, uint32_t sr)
     deck_set(d, PD_DECK_DROP, 0);
     deck_set(d, PD_DECK_PITCH, 16384);
     deck_set(d, PD_DECK_JOG, 10000);
+    d->boost = DK_ONE;
     deck_reset(d);
 }
 
@@ -625,6 +642,7 @@ void pd_deck_vari(void *st, int on, int32_t rate)
     d->vari_on_req = (uint8_t)(on != 0);
 }
 void pd_deck_grain_still(void *st, int on) { ((deck_t *)st)->gr_still = (uint8_t)(on != 0); }
+void pd_deck_boost(void *st, unsigned db) { ((deck_t *)st)->boost = BOOST_Q12[db > 6u ? 6u : db]; }
 
 static unsigned slice_n(const deck_t *d)
 {
@@ -800,13 +818,15 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
         d->rate = shortest(target - d->pos, L) / (int32_t)frames;
         break;
     }
-    case PD_DK_HAND: {                          /* the record follows the hand, an eighth of the way a block */
-        const int32_t cap = 16 * d->motor;
-        int32_t mv = d->hand >> 3;
+    case PD_DK_HAND: {                          /* the record follows the hand, an eighth of the way a block; the */
+        const int32_t cap = 16 * d->motor;      /* speed eased half way there a block (a platter's mass: a click is */
+        int32_t mv = d->hand >> 3;              /* a push, not a step), the hand debited what the samples moved */
         if (!mv && d->hand)
             mv = d->hand;
-        d->rate = pd_clamp(mv / (int32_t)frames, -cap, cap);
-        d->hand -= d->rate * (int32_t)frames;
+        const int32_t want = pd_clamp(mv / (int32_t)frames, -cap, cap);
+        d->rate = d->rate_last + (want - d->rate_last) / 2;
+        if (d->rate == d->rate_last && want != d->rate_last)
+            d->rate = want;
         break;
     }
     case PD_DK_THROW:                           /* drifts back to the motor's speed */
@@ -910,28 +930,48 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
     if (d->mode == PD_DK_OFF && !gate && d->fader == 0 && d->dcz == 0) {
         d->pos = wrapq(d->pos + d->rate * (int32_t)frames, L);
         d->angle += (uint32_t)d->rate * 13u * frames;
+        d->rate_last = d->rate;
+        d->boost_cur = DK_ONE;
         if (in != out)
             for (unsigned i = 0; i < frames; i++)
                 out[i] = in[i];
         return;
     }
 
-    {   /* TAME: flat up to 1.75x, then the faster the record goes the darker (to ~2 kHz at 8x) */
+    {   /* TAME: flat up to 2.5x, then the faster the record goes the darker (to ~3 kHz at 8x) */
         const int32_t ar = d->rate < 0 ? -d->rate : d->rate, x = (ar > 64 * DK_ONE ? 64 * DK_ONE : ar) >> 4;   /* Q8 */
-        int32_t k = x <= 448 ? 16384 : 16384 * 448 / x;
-        if (k < 4000)
-            k = 4000;
+        int32_t k = x <= 640 ? 16384 : 16384 * 640 / x;
+        if (k < 5000)
+            k = 5000;
         d->tame_k += (k - d->tame_k) >> 1;
     }
 
-    const int32_t ft = gate ? 32767 : 0, mode = (int32_t)d->mode;
-    int32_t rate = d->rate;
-    const int32_t fast = mode != PD_DK_GRAIN && (rate > DK_ONE || rate < -DK_ONE);
+    {   /* the hand's moves made up to the loop's level (a throw: less the nearer the motor's speed it is) */
+        int32_t tg = DK_ONE;
+        if ((d->mode == PD_DK_SCR && !d->pending) || d->mode == PD_DK_HAND || d->mode == PD_DK_SPIN)
+            tg = d->boost;
+        else if (d->mode == PD_DK_THROW && d->motor) {
+            int32_t off = d->rate - d->motor;
+            off = off < 0 ? -off : off;
+            tg = DK_ONE + (d->boost - DK_ONE) * (off > d->motor ? d->motor : off) / d->motor;   /* (<= 4077 * 8192) */
+        }
+        d->boost_cur += (tg - d->boost_cur) >> 3;
+        if (d->boost_cur - tg < 8 && tg - d->boost_cur < 8)
+            d->boost_cur = tg;
+    }
+
+    const int32_t ft = gate ? 32767 : 0, mode = (int32_t)d->mode, boost = d->boost_cur;
+    /* the speed glides from where the last block left it (no step a block: no buzz at the block rate) */
+    const int ramp = mode == PD_DK_HAND || mode == PD_DK_THROW || mode == PD_DK_SPIN || mode == PD_DK_BRAKE
+                     || mode == PD_DK_MOTOR || mode == PD_DK_VARI;
+    const int32_t r_step = ramp ? (d->rate - d->rate_last) / (int32_t)frames : 0;
+    int32_t rate = ramp ? d->rate - r_step * (int32_t)frames : d->rate, moved = 0;
     int32_t pos = d->pos, fd = d->fader;
     const uint32_t gr_h = mode == PD_DK_GRAIN ? (d->gr_len >> 1) : 1u;
     const uint32_t gr_winc = mode == PD_DK_GRAIN ? (32767u / (gr_h ? gr_h : 1u)) : 0u;
     for (unsigned i = 0; i < frames; i++) {
         int32_t s = 0;
+        rate += r_step;
         fd += (ft - fd) >> DK_FADER_SH;
         if (mode == PD_DK_CHOP && !d->ch_left) {
             uint32_t sl = beat >> (d->reach >= 4u ? 2u : 1u);
@@ -960,14 +1000,15 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
                     int32_t sp = (int32_t)rnd(d, d->gr_len) - (int32_t)gr_h;
                     d->gr_p1 = wrapq(d->gr_c + sp * DK_ONE, L);
                 }
-                const int32_t w0 = (int32_t)((p0 < gr_h ? p0 : d->gr_len - 1u - p0) * gr_winc);
-                const int32_t w1 = 32767 - w0;
+                /* equal power (the grains are far apart on the tape, so unrelated): sin / cos of the ramp */
+                const uint32_t u = (p0 < gr_h ? p0 : d->gr_len - 1u - p0) * gr_winc;
+                const int32_t w0 = pd_sine(u << 15), w1 = pd_sine((32767u - (u > 32767u ? 32767u : u)) << 15);
                 const int32_t s0 = rd_lerp(d, &v, d->gr_p0, d->len);
                 const int32_t s1 = rd_lerp(d, &v, d->gr_p1, d->len);
                 s = ((s0 * w0) + (s1 * w1)) >> 15;
             } else {
                 const uint32_t ip = (uint32_t)(pos >> DK_Q);
-                if (fast) {                     /* a box over the samples it passed: no aliasing whine */
+                if (rate > DK_ONE || rate < -DK_ONE) {   /* a box over the samples it passed: no aliasing whine */
                     int32_t n = (rate < 0 ? -rate : rate) >> DK_Q, acc = 0;
                     if (n > 24)
                         n = 24;
@@ -987,6 +1028,12 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
                                 j -= (int32_t)d->len;
                             acc += rd(d, &v, (uint32_t)j);
                         }
+                    }
+                    {   /* slid by the needle's fraction: the box of the interpolated tape (no drop-sample grit) */
+                        int32_t ja = rate > 0 ? (int32_t)ip + 1 : (int32_t)ip + n + 1, jb = rate > 0 ? (int32_t)ip - n : (int32_t)ip;
+                        ja = ja >= (int32_t)d->len ? ja - (int32_t)d->len : ja;
+                        jb = jb < 0 ? jb + (int32_t)d->len : jb;
+                        acc += ((rd(d, &v, (uint32_t)ja) - rd(d, &v, (uint32_t)jb)) * (pos & (DK_ONE - 1))) >> DK_Q;
                     }
                     s = (acc * (int32_t)INV_BOX[n]) >> 15;
                 } else {
@@ -1015,6 +1062,8 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
             d->tame1 += ((s - d->tame1) * d->tame_k) >> 14;
             d->tame2 += ((d->tame1 - d->tame2) * d->tame_k) >> 14;
             s = (d->tame2 * fd) >> 15;
+            if (boost != DK_ONE)
+                s = soft((s * boost) >> DK_Q);
         }
         d->dcz += s - (d->dcz >> 10);           /* a still record is silence, not a step (Q10: it settles to 0) */
         out[i] = in[i] + pd_mulq15(pd_clamp(s - (d->dcz >> 10), -32767, 32767), d->level);
@@ -1062,7 +1111,12 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
             if (mode == PD_DK_CHOP && d->ch_left)
                 d->ch_left--;
             pos = wrapq(pos + rate, L);
-        }    }
+            moved += rate;
+        }
+    }
+    if (mode == PD_DK_HAND)
+        d->hand -= moved;
+    d->rate_last = rate;
     d->pos = pos;
     d->fader = fd;
     d->angle += (uint32_t)(d->mode == PD_DK_WAIT ? 0 : rate) * 13u * frames;   /* 33 1/3 rpm at speed */

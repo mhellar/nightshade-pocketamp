@@ -75,6 +75,7 @@ void pd_deck_slice_hit(void *deck, int32_t steps);
 void pd_deck_ratchet(void *deck, unsigned div);
 void pd_deck_vari(void *deck, int on, int32_t rate);
 void pd_deck_grain_still(void *deck, int on);
+void pd_deck_boost(void *deck, unsigned db);              /* the hand's moves (scratch, jog, backspin, throw): +0..6 dB */
 
 /* for drawing */
 typedef struct {

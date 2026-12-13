@@ -63,8 +63,8 @@ static volatile uint16_t peak_in, peak_out;
 static volatile uint32_t clock_s;           /* samples since start */
 
 /* the drawer's rows */
-enum { D_AMP, D_WEAR, D_EVOLVE, D_DROP, D_TEMPO, D_DEMO, D_GAIN, D_LOOK, D_COLOR, D_VERSION, D_ROWS };
-static const char *const DRAWER_LABEL[D_ROWS] = { "AMP", "TAPE WEAR", "EVOLVE", "DROP", "TEMPO", "DEMO BEAT",
+enum { D_AMP, D_SKR, D_WEAR, D_EVOLVE, D_DROP, D_TEMPO, D_DEMO, D_GAIN, D_LOOK, D_COLOR, D_VERSION, D_ROWS };
+static const char *const DRAWER_LABEL[D_ROWS] = { "AMP", "SKRATCH LVL", "TAPE WEAR", "EVOLVE", "DROP", "TEMPO", "DEMO BEAT",
                                                   "INPUT GAIN", "LOOK", "COLOR", "VERSION" };
 static const char *const LOOK_NAME[] = { "ORBIT", "VFD 89" };
 static const char *const AMP_NAME[PD_AMP_MODELS] = { "OFF", "CLEAN", "CRUNCH", "LEAD" };
@@ -76,6 +76,7 @@ static struct {
     int32_t master;
     uint32_t bpm10, loop_len, loop_beats;
     uint8_t amp_model, wear, evolve, drop, demo, color;
+    uint8_t skr_db;                          /* the hand's moves over the loop, 0..6 dB */
     int32_t gain;                            /* the input's, 4096 = 1x */
     /* the wheel */
     uint16_t wangle;                         /* its turn, 65536 a turn */
@@ -663,6 +664,10 @@ static void drawer_adjust(int32_t det)
         fw.amp_model = (uint8_t)clampi(fw.amp_model + dir, 0, PD_AMP_MODELS - 1);
         node_set(&amp, PD_AMP_MODEL, fw.amp_model);
         break;
+    case D_SKR:
+        fw.skr_db = (uint8_t)clampi(fw.skr_db + dir, 0, 6);
+        pd_deck_boost(eng.deck.state, fw.skr_db);
+        break;
     case D_WEAR:
         fw.wear = dir > 0;
         pd_looper_wear(eng.looper.state, fw.wear);
@@ -1146,6 +1151,8 @@ static void fill_drawer(void)
         r->value[0] = 0;
     }
     put_s(mdl.rows[D_AMP].value, AMP_NAME[fw.amp_model]);
+    put_s(put_u(put_s(mdl.rows[D_SKR].value, "+"), fw.skr_db), " DB");
+    mdl.rows[D_SKR].bar = (int32_t)(fw.skr_db * 32767u / 6u);
     put_s(mdl.rows[D_WEAR].value, fw.wear ? "ON" : "OFF");
     mdl.rows[D_WEAR].kind = UI_ROW_SWITCH;
     put_s(mdl.rows[D_EVOLVE].value, fw.evolve ? "ON" : "OFF");
@@ -1294,6 +1301,8 @@ void app_init(uint32_t palette)
     }
     if (pd_node_make(&eng.punch, &arena, &PD_PUNCH, PD_FS))
         eng.punch.dsp = NULL;
+    fw.skr_db = 3;                                           /* scratches just over the loop (they lose 1..4 dB) */
+    pd_deck_boost(eng.deck.state, fw.skr_db);
     pd_looper_roll(eng.looper.state, 1);                     /* GRAB: the rolling half */
     fw.master = eng.master = 26214;
     fw.bpm10 = 900;                                          /* the demo beat's boom bap, until a loop sets it */
