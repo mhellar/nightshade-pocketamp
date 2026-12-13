@@ -1370,6 +1370,98 @@ static int ob_echo(const ui_model_t *m, int32_t r, uint32_t a, int32_t pxa)
     return -1;
 }
 
+/* the op-art field: rings of dots, hex-packed, each dot's size its value (a halftone); 7 px apart */
+#define OD_R0 165
+#define OD_P 7
+#define OD_NR 8
+static uint32_t od_w[OD_NR];                                 /* a dot's width round the wheel, per ring */
+static void od_frame(void)
+{
+    int32_t k;
+    for (k = 0; k < OD_NR; k++)
+        od_w[k] = 65536u / (uint32_t)((2 * 355 * (OD_R0 + k * OD_P)) / (113 * OD_P));
+}
+
+/* the dot (ring k, centre ac on the wheel, rc from the needle) a value 0 .. 256, and hot? */
+static int32_t od_value(const ui_model_t *m, int32_t k, uint32_t ac, int32_t rc, uint32_t j, int *hot)
+{
+    int32_t v = 0;
+    switch (m->wmode) {
+    case UI_W_DECK:
+    case UI_W_CLOUD:
+        if (m->wmode == UI_W_CLOUD && (m->wflags & UI_WF_LIT)) {   /* frozen: a shimmer of grains */
+            uint32_t h = ob_hash(j * 31u + (uint32_t)k * 977u + (m->wphase >> 11));
+            v = (int32_t)(h & 0xFFu);
+            v = v * v >> 8;
+            *hot = v > 200;
+        } else {                                             /* the record's peaks, filling the rings outward */
+            uint32_t wb = ac * UI_WAVE >> 16;
+            int32_t amp = m->wave_n && wb < m->wave_n ? m->wave[wb] : 0;
+            v = 48 + (amp * OD_NR * 256 / 200 - k * 256) / 2;
+            if (m->wmode == UI_W_CLOUD)
+                v = v * 2 / 3;
+            if (v < 14)
+                v = 14;                                      /* the floor: a fine halftone everywhere */
+            *hot = m->wmode == UI_W_DECK && rc > -(int32_t)od_w[k] && rc < (int32_t)od_w[k];
+        }
+        break;
+    case UI_W_ECHO: {                                        /* ripples of dots riding out */
+        int32_t lam = 14 + m->wgauge / 2000, t = (k * OD_P * 256 / lam - (int32_t)(m->wphase >> 6)) & 255;
+        v = (t < 128 ? t : 255 - t) * 2;
+        if (!(m->wflags & UI_WF_LIT))
+            v = v / 2 + 20;
+        break;
+    }
+    case UI_W_MORPH: {                                       /* a lit sphere of dots round the needle */
+        int32_t span = 900 + ob_amt * 7000 / 65536, d = rc < 0 ? -rc : rc;
+        v = m->wflags & UI_WF_DRY ? 24 : 256 - d * 256 / span + (k - OD_NR / 2) * 12;
+        break;
+    }
+    case UI_W_SLICE: {
+        uint32_t n = m->wnslice ? m->wnslice : 16u, s = ac / (65536u / n);
+        v = s == m->wslice ? 256 : (s & 1u ? 40 : 96);
+        *hot = s == m->wslice;
+        break;
+    }
+    default:
+        break;
+    }
+    return v + (int32_t)ob_pulse / 5;
+}
+
+/* a pixel of the field: a colour index, or -1 */
+static int od_px(const ui_model_t *m, int32_t r, uint32_t phi, uint32_t a, int32_t rel, int32_t pxa)
+{
+    const int32_t k = (r - OD_R0 + OD_P / 2) / OD_P, dr = r - (OD_R0 + k * OD_P);
+    uint32_t w, off, j, ac;
+    int32_t dt, d2, v, rq, hot = 0, ri;
+    if (k < 0 || k >= OD_NR)
+        return -1;
+    w = od_w[k];
+    off = (k & 1) ? w / 2u : 0u;                             /* hex packing: every other ring half a dot on */
+    if (m->wmode == UI_W_CLOUD && (m->wflags & UI_WF_LIT))
+        off += (uint32_t)k * (m->wphase >> 4);               /* frozen: the rings twist into a spiral */
+    j = ((a + off) & 0xFFFFu) / w;
+    dt = (int32_t)((a + off) & 0xFFFFu) - (int32_t)(j * w + w / 2u);
+    ac = (a - (uint32_t)dt) & 0xFFFFu;
+    dt = dt * 16 / pxa;                                      /* Q4 px */
+    v = od_value(m, k, ac, rel - (int32_t)((int32_t)(uint16_t)(a - ac) == 0 ? 0 : (int16_t)(uint16_t)(a - ac)), j, &hot);
+    ri = (r - WR0) / CELL_R;                                 /* the show swells the dots it passes */
+    if (ri >= 0 && ri < NROWS)
+        v += (int32_t)glow_step(ri, phi / CELL_A, C_OFF);
+    if (v <= 8)
+        return -1;
+    if (v > 256)
+        v = 256;
+    rq = 9 + v * 46 / 256;                                   /* the dot's radius, Q4: 0.6 .. 3.4 px */
+    d2 = dr * dr * 256 + dt * dt;
+    if (d2 > (rq + 6) * (rq + 6))
+        return -1;
+    if (d2 > (rq - 6) * (rq - 6))
+        return hot ? OC_LIT : OC_LINE;                       /* its edge, half lit */
+    return hot ? OC_HOT : OC_LIT;
+}
+
 static void orbit_band(const ui_model_t *m)
 {
     int32_t y0 = HEAD_H, y1 = H, y;
@@ -1383,7 +1475,7 @@ static void orbit_band(const ui_model_t *m)
         uint16_t *row = &cv_px[(uint32_t)(y + cv_oy) * cv_w];
         r = (int32_t)isqrt((uint32_t)(dx * dx + dy * dy));
         for (; x < W; x++, dx++) {
-            int c = -1;
+            int c = -1, in_field = 0;
             r2 = dx * dx + dy * dy;
             while (r > 0 && r * r > r2)
                 r--;
@@ -1403,10 +1495,11 @@ static void orbit_band(const ui_model_t *m)
                         int lit = m->wmode == UI_W_SLICE ? i == m->wslice : i == ob_needle_a / w;
                         if (a % w >= (uint32_t)pxa * 2u)
                             c = lit ? OC_CORE_LIT : OC_CORE;
-                    } else if (r == OB_CORE0 - 2 || r == OB_TREE0 - 3) {
+                    } else if (r == OB_CORE0 - 2) {
                         c = OC_TRACK;
-                    } else if (r >= OB_TREE0 && r <= OB_TREE1) {
-                        c = m->wmode == UI_W_ECHO ? ob_echo(m, r, a, pxa) : ob_tree(m, r, a, pxa);
+                    } else if (r >= OD_R0 - 4 && r < OD_R0 + OD_NR * OD_P - 3) {
+                        c = od_px(m, r, phi, a, rel, pxa);
+                        in_field = 1;
                     } else if (r >= OB_GA0 && r < OB_GA1 && ga >= 0 && ga <= OB_GSPAN) {   /* the gauge */
                         int32_t v = ga * 65536 / OB_GSPAN;
                         if (v >= lo && v <= hi) {
@@ -1432,10 +1525,9 @@ static void orbit_band(const ui_model_t *m)
                     {   /* its diamond, in a ring */
                         int32_t dr = r - 244, dt = rel * 16 / pxa;
                         int32_t ad = (dr < 0 ? -dr : dr) * 16 + (dt < 0 ? -dt : dt), d2 = dr * dr * 256 + dt * dt;
-                        if (ad <= 4 * 16)
+                        (void)d2;
+                        if (ad <= 5 * 16)
                             c = OC_HOT;
-                        else if (d2 >= 36 * 256 && d2 <= 50 * 256)
-                            c = OC_LIT;
                     }
                 }
                 if (c >= 0) {
@@ -1443,11 +1535,10 @@ static void orbit_band(const ui_model_t *m)
                 } else {
                     int32_t ri = (r - WR0) / CELL_R;
                     uint32_t fc = phi / CELL_A;
-                    if (r >= WR0 && ri < NROWS && glow[ri][fc] > 8u &&      /* the show, as a wireframe of its cells */
+                    if (!in_field && r >= WR0 && ri < NROWS && glow[ri][fc] > 8u &&      /* the show, as a wireframe of its cells */
                         ((r - WR0) % CELL_R == 0 || phi % CELL_A < (uint32_t)pxa))
                         row[x] = glow_px(glow_step(ri, fc, C_OFF), 0);
-                    else if (r >= OB_CORE1 && r < OB_CORE1 + 48)
-                        row[x] = ob_haze[(r - OB_CORE1) / 2];
+
                 }
             }
         }
@@ -1481,14 +1572,10 @@ static void orbit_column(const ui_model_t *m)
     cv_rect(3, HEAD_H + 1, WCOL - 8, 1, track);
     if (m->hold_to)
         cv_rect(3, HEAD_H + 1, (WCOL - 8) * m->hold_frac / 255, 2, T_ACCENT);
-    cv_rect(8, 38, 4 * 17, 1, track);                        /* the modes, a chain of nodes */
-    for (i = 0; i < UI_W_MODES; i++) {
-        if (i == m->wmode) {
-            orbit_dot(8 + i * 17, 38, 5, T_THEME, T_BG);
-            orbit_dot(8 + i * 17, 38, 2, T_ACCENT, T_ACCENT);
-        } else {
-            orbit_dot(8 + i * 17, 38, 3, i < m->wmode ? T_THEME : track, T_BG);
-        }
+    for (i = 0; i < UI_W_MODES; i++) {                       /* the modes, a halftone ramp up to the one on */
+        int32_t d = i - m->wmode, ad = d < 0 ? -d : d;
+        int32_t rad = ad == 0 ? 6 : ad == 1 ? 3 : ad == 2 ? 2 : 1;
+        orbit_dot(8 + i * 17, 38, rad, ad == 0 ? T_ACCENT : T_THEME, ad == 0 ? T_ACCENT : T_THEME);
     }
     {
         const char *nm = NAME[m->wmode % UI_W_MODES];
@@ -1534,7 +1621,7 @@ static void orbit_column(const ui_model_t *m)
             if (a)
                 cv_rect(4 + i * 2, 156 - a, 1, a, i < p ? T_THEME : track);
         }
-        orbit_dot(4 + p * 2, 156, 3, T_ACCENT, T_BG);
+        orbit_dot(4 + p * 2, 156, 3, T_ACCENT, T_ACCENT);
     } else {
         cv_text_fit(4, 144, &AF_S, "NO LOOP", T_DIM, T_BG, WCOL - 8);
     }
@@ -1569,6 +1656,7 @@ static void wheel_page(const ui_model_t *m)
         glow_lut_make();
         fx_frame(m);
         orbit_frame(m);
+        od_frame();
     }
     if (m->wintro) {                                          /* the ignition: the band, and the name typed in */
         static const char WORD[] = "FLYWHEEL";
