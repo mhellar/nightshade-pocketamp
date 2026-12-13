@@ -50,8 +50,9 @@ static const int32_t SEMI_Q16[25] = {
 };
 
 /* the vowels' formants A E I O U, as pd_svf cutoffs (20 Hz * 2^(10 c / 32768)) */
-static const int16_t F1C[5] = { 17006, 15492, 12304, 15836, 12802 };
-static const int16_t F2C[5] = { 18901, 21376, 22411, 17670, 17835 };
+/* FLYWHEEL: the vowels in a talk box's order, dark to bright: U O A E I (were A E I O U) */
+static const int16_t F1C[5] = { 12802, 15836, 17006, 15492, 12304 };
+static const int16_t F2C[5] = { 17835, 17670, 18901, 21376, 22411 };
 
 /* ------------------------------------------------------------ helpers --- */
 
@@ -169,6 +170,8 @@ typedef struct {
     uint32_t bwc;
     int32_t bpend, blp, bhp, bband, btail;
     int bmode;                         /* the newest of the three: its character goes on in the tail */
+    int32_t echo_cur, echo_fb;         /* FLYWHEEL: ECHO's time as it glides (Q8: a moved time bends the pitch,
+                                        * as a tape echo's speed knob), and its feedback (Q15, 18022 = 0.55) */
     /* the reverb (REVERB, SHIMMER) */
     int16_t *fdn;
     uint16_t fdn_off[8], fdn_pos[8];
@@ -246,8 +249,11 @@ static void punch_reset(void *state)
     p->fade = 0;
     p->btail = p->rtail = 0;
     p->bmode = PD_P_ECHO;
+    p->echo_cur = 0;
+    p->echo_fb = 18022;
 }
 
+void pd_punch_echo_fb(void *st, int32_t fb) { ((punch_t *)st)->echo_fb = pd_clamp(fb, 0, 39322); }   /* .. 1.2 */
 /* ----------------------------------------------------------- controls --- */
 
 void pd_punch_hold(void *st, unsigned fx, unsigned who, int on)
@@ -805,14 +811,21 @@ static void space(punch_t *p, pd_sample *x, pd_sample *L, pd_sample *R, unsigned
                 wr += mulq(b, 19661);
                 break;
             }
-            default:                                   /* ECHO: the time is the amount; R a hair later */
-                a = bus_tap(p, (uint32_t)echo_d);
-                b = bus_tap(p, (uint32_t)pd_clamp(echo_d + (echo_d >> 6), 0, 32600 << 8));
+            default: {                                 /* ECHO: the time is the amount; R a hair later. The time
+                                                        * glides to it (~25 ms): turned, the echoes bend in pitch */
+                if (!p->echo_cur)
+                    p->echo_cur = echo_d;
+                p->echo_cur += (echo_d - p->echo_cur) >> 10;
+                const int32_t ed = p->echo_cur;
+                a = bus_tap(p, (uint32_t)ed);
+                b = bus_tap(p, (uint32_t)pd_clamp(ed + (ed >> 6), 0, 32600 << 8));
                 p->blp += ((a - p->blp) * 13107) >> 15;
-                bus_push(p, in + mulq(p->blp, 18022));
+                bus_push(p, p->echo_fb > 24000 ? sclip(in + ((lim(p->blp) >> 1) * p->echo_fb >> 14))
+                                               : in + mulq(p->blp, p->echo_fb));
                 wl += mulq(a, 22938);
                 wr += mulq(b, 22938);
                 break;
+            }
             }
             int32_t e = abs32(a) > abs32(b) ? abs32(a) : abs32(b);
             if (e > btail) btail = e;
@@ -1010,7 +1023,7 @@ void pd_punch_value_text(unsigned fx, int32_t a, char *o)
     case PD_P_PHASER: put_s(put_c(o, xmap(a, 5, 25895), 2), " HZ"); break;
     case PD_P_AUTOPAN: put_s(put_c(o, xmap(a, 20, 24195), 2), " HZ"); break;
     case PD_P_ECHO: put_s(put_u(o, xmap(a, 60, 14846)), " MS"); break;
-    case PD_P_VOWEL: { static const char *const V[5] = { "A", "E", "I", "O", "U" }; put_s(o, V[(a * 5) >> 15]); break; }
+    case PD_P_VOWEL: { static const char *const V[5] = { "U", "O", "A", "E", "I" }; put_s(o, V[(a * 5) >> 15]); break; }
     case PD_P_KILL: { static const char *const K[3] = { "LOWS", "MIDS", "HIGHS" }; put_s(o, K[(a * 2 + 16384) >> 15]); break; }
     case PD_P_CRUSH: put_s(put_u(o, 12u - (uint32_t)((a * 10) >> 15)), " BIT"); break;
     case PD_P_DECIMATE: put_s(put_u(o, PD_FS / (uint32_t)(1 + ((((a * a) >> 15) * 80) >> 15))), " HZ"); break;

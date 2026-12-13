@@ -32,7 +32,7 @@ $CC -c "$BSP/chip/crt0.S" -o "$O/crt0.o"
 $CC -c "$BSP/chip/fm1_vec.S" -o "$O/vec.o"
 $CC -c "$BSP/chip/fm1_isr.S" -o "$O/isr.o"
 OBJS="$O/crt0.o $O/vec.o $O/isr.o"
-for f in firmware/pa/main.c src/app/app.c src/ui/ui.c src/dsp/pd_core.c src/dsp/pd_osc.c src/dsp/pd_modules.c src/dsp/pd_effects.c \
+for f in firmware/pa/main.c ${PENDEL_APP:-src/app/flywheel.c} src/ui/ui.c src/dsp/pd_core.c src/dsp/pd_osc.c src/dsp/pd_modules.c src/dsp/pd_effects.c \
          src/dsp/pd_rack.c src/dsp/pd_looper.c src/dsp/pd_tuner.c src/dsp/pd_metro.c src/dsp/pd_deck.c src/dsp/pd_punch.c src/dsp/pd_bass.c src/dsp/pd_wob.c; do
     o="$O/$(basename "$f" .c).o"
     case "$f" in

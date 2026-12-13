@@ -68,4 +68,6 @@ int pd_punch_active(const void *p);                       /* anything on, or a t
 /* the amount in words, for the screen: "250 MS", "1.50X", "-3 ST" (at most 11 characters) */
 void pd_punch_value_text(unsigned fx, int32_t v, char *out);
 
+/* FLYWHEEL: ECHO's feedback, Q15 (18022 = 0.55 as set; above ~0.75 it is clipped as it goes round: a dub throw) */
+void pd_punch_echo_fb(void *p, int32_t fb);
 #endif

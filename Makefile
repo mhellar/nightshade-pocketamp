@@ -17,7 +17,7 @@ CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-si
 DSP := src/dsp/pd_core.c src/dsp/pd_osc.c src/dsp/pd_modules.c src/dsp/pd_effects.c src/dsp/pd_rack.c src/dsp/pd_looper.c \
        src/dsp/pd_tuner.c src/dsp/pd_metro.c src/dsp/pd_deck.c src/dsp/pd_punch.c src/dsp/pd_bass.c src/dsp/pd_wob.c
 
-.PHONY: test wav ui sim clean deck punch bass wob
+.PHONY: test wav ui sim clean deck punch bass wob fly
 test: $(BUILD)/test_dsp
 	$(BUILD)/test_dsp
 
@@ -90,6 +90,16 @@ ui: $(BUILD)/ui_render
 	rm -rf $(BUILD)/ui && mkdir -p $(BUILD)/ui
 	$(BUILD)/ui_render $(BUILD)/ui
 	python3 tools/ppm2png.py $(BUILD)/ui
+
+# FLYWHEEL (src/app/flywheel.c): the scripted session on the host, its screens (build/fly/*.png) and its sound
+FLY := src/app/flywheel.c src/ui/ui.c
+$(BUILD)/fly_sim: $(FLY) $(DSP) src/ui/gfx.c src/ui/ui.h src/app/app.h tests/fly_sim.c host/wav.c $(UI_HDR) $(BUILD)/pd_tables.h
+	$(CC) $(UI_CFLAGS) -Ihost -DUI_SPLASH_FLYWHEEL -o $@ $(FLY) $(DSP) tests/fly_sim.c host/wav.c -lm
+
+fly: $(BUILD)/fly_sim
+	rm -rf $(BUILD)/fly && mkdir -p $(BUILD)/fly
+	$(BUILD)/fly_sim $(BUILD)/fly
+	python3 tools/ppm2png.py $(BUILD)/fly
 
 SIM_EXPORTS := _sim_init,_sim_in,_sim_out,_sim_screen,_sim_audio,_sim_keys,_sim_volume,_sim_knob,_sim_midi,_sim_frame
 sim/pendel.wasm: $(APP) $(DSP) src/ui/gfx.c src/ui/ui.h src/app/app.h sim/sim_api.c $(UI_HDR) $(BUILD)/pd_tables.h

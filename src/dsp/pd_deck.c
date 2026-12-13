@@ -187,8 +187,16 @@ typedef struct {
     int32_t jog_seen, scrub_seen;
     uint32_t spin_seen, brake_seen, pend_n;
     uint8_t scr_on, frz_on, lfx_cur, cut_on;
+    /* FLYWHEEL: SLICE, VARI, GRAIN still */
+    uint32_t sl_pts[PD_DECK_SLICES + 1];        /* the cuts, and the record's length after the last */
+    volatile uint32_t sl_n;                     /* (0: none set) */
+    uint32_t sl_idx, sl_len, sl_left, sl_idle, sl_ratn, sl_rat_left, sl_rat_t;
+    int32_t sl_start, vari;
+    volatile int32_t slice_total, vari_req;
+    volatile uint8_t rat_req, vari_on_req, gr_still;
+    int32_t slice_seen;
+    uint8_t rat_on, vari_on;
 } deck_t;
-
 static int32_t wrapq(int32_t p, int32_t L)
 {
     while (p < 0)
@@ -532,6 +540,9 @@ void pd_deck_freeze(void *st, int on) { pd_deck_loopfx(st, PD_LFX_FREEZE, on); }
 void pd_deck_cut(void *st, int on) { ((deck_t *)st)->cut_req = (uint8_t)(on != 0); }
 
 /* the requests since the last block, in the order a player would make them */
+static void do_slice(deck_t *d, int32_t steps, uint32_t beat);
+static void do_ratchet(deck_t *d, unsigned div, uint32_t beat);
+
 static void take_mail(deck_t *d)
 {
     const int32_t j = d->jog_total;
@@ -561,6 +572,28 @@ static void take_mail(deck_t *d)
         d->jog_seen = j;
     }
     {
+        const uint32_t beat = beat_of(d);
+        const int32_t sh = d->slice_total;
+        if (sh != d->slice_seen) {
+            do_slice(d, sh - d->slice_seen, beat);
+            d->slice_seen = sh;
+        }
+        if (d->rat_req != d->rat_on) {
+            d->rat_on = d->rat_req;
+            do_ratchet(d, d->rat_on, beat);
+        }
+        d->vari = d->vari_req;
+        if (d->vari_on_req != d->vari_on) {
+            d->vari_on = d->vari_on_req;
+            if (d->vari_on) {
+                d->mode = PD_DK_VARI;
+                d->pending = 0;
+            } else if (d->mode == PD_DK_VARI) {
+                d->rate = d->motor;
+                let_go(d);
+            }
+        }
+    }    {
         const int32_t sc = d->scrub_total;
         if (sc != d->scrub_seen) {
             do_scrub(d, sc - d->scrub_seen);
@@ -571,6 +604,88 @@ static void take_mail(deck_t *d)
 
 void pd_deck_hamster(void *st, int on) { ((deck_t *)st)->hamster = (uint8_t)(on != 0); }
 
+/* ------------------------------------------------------------------------------- FLYWHEEL: SLICE, VARI --- */
+
+void pd_deck_slices(void *st, const uint32_t *starts, unsigned n)
+{
+    deck_t *d = st;
+    if (n > PD_DECK_SLICES)
+        n = PD_DECK_SLICES;
+    d->sl_n = 0;                                /* (the audio side reads none while they change) */
+    for (unsigned i = 0; i < n; i++)
+        d->sl_pts[i] = starts[i];
+    d->sl_n = n;
+}
+void pd_deck_slice_hit(void *st, int32_t steps) { ((deck_t *)st)->slice_total += steps; }
+void pd_deck_ratchet(void *st, unsigned div) { ((deck_t *)st)->rat_req = (uint8_t)(div == 32u ? 32u : div ? 16u : 0u); }
+void pd_deck_vari(void *st, int on, int32_t rate)
+{
+    deck_t *d = st;
+    d->vari_req = pd_clamp(rate, -2 * DK_ONE, 2 * DK_ONE);
+    d->vari_on_req = (uint8_t)(on != 0);
+}
+void pd_deck_grain_still(void *st, int on) { ((deck_t *)st)->gr_still = (uint8_t)(on != 0); }
+
+static unsigned slice_n(const deck_t *d)
+{
+    unsigned n = d->sl_n;
+    while (n && d->sl_pts[n - 1u] >= d->len)    /* cuts set for a longer record: dropped */
+        n--;
+    return n;
+}
+
+static unsigned slice_at(const deck_t *d, unsigned n, uint32_t p)
+{
+    unsigned i = 0;
+    while (i + 1u < n && d->sl_pts[i + 1u] <= p)
+        i++;
+    return i;
+}
+
+/* the slice in hand from its start (forward) or its end (backward), no longer than a beat */
+static void slice_fire(deck_t *d, unsigned n, int dir, uint32_t most)
+{
+    const uint32_t a = d->sl_pts[d->sl_idx], b = d->sl_idx + 1u < n ? d->sl_pts[d->sl_idx + 1u] : d->len;
+    uint32_t l = b > a ? b - a : 1u;
+    if (l > most)
+        l = most;
+    d->sl_len = d->sl_left = l;
+    d->sl_start = (int32_t)((dir > 0 ? a : a + l - 1u) << DK_Q);
+    d->pos = d->sl_start;
+    d->rate = dir > 0 ? d->motor : -d->motor;
+    d->sl_idle = 0;
+}
+
+static void do_slice(deck_t *d, int32_t steps, uint32_t beat)
+{
+    const unsigned n = slice_n(d);
+    const int dir = steps > 0 ? 1 : -1;
+    if (!steps || !d->len || !n)
+        return;
+    if (d->mode != PD_DK_SLICE) {
+        d->sl_idx = slice_at(d, n, (uint32_t)(d->pos >> DK_Q));
+        d->mode = PD_DK_SLICE;
+        d->pending = 0;
+        steps -= steps > 0 ? 1 : -1;            /* the first click plays the slice under the needle */
+    }
+    d->sl_idx = (uint32_t)(((int32_t)d->sl_idx + steps % (int32_t)n + (int32_t)n) % (int32_t)n);
+    slice_fire(d, n, dir, beat);}
+
+static void do_ratchet(deck_t *d, unsigned div, uint32_t beat)
+{
+    const unsigned n = slice_n(d);
+    d->sl_ratn = div;
+    if (!div || !d->len || !n)
+        return;
+    if (d->mode != PD_DK_SLICE) {
+        d->sl_idx = slice_at(d, n, (uint32_t)(d->pos >> DK_Q));
+        d->mode = PD_DK_SLICE;
+        d->pending = 0;
+        slice_fire(d, n, 1, beat);
+    }
+    d->sl_rat_left = (beat * 4u) / div;
+    d->sl_rat_t = 0;
+}
 void pd_deck_get_info(const void *st, pd_deck_info *in)
 {
     const deck_t *d = st;
@@ -584,8 +699,9 @@ void pd_deck_get_info(const void *st, pd_deck_info *in)
     in->len = d->len;
     in->angle = d->angle;
     in->tech_ph = d->mode == PD_DK_SCR && !d->pending ? d->ph : 0;
+    in->slice = (uint8_t)d->sl_idx;
+    in->nslice = (uint8_t)slice_n(d);
 }
-
 static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned frames)
 {
     deck_t *d = st;
@@ -603,6 +719,9 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
         d->scrub_seen = d->scrub_total;
         d->spin_seen = d->spin_n;
         d->brake_seen = d->brake_n;
+        d->slice_seen = d->slice_total;
+        d->rat_on = d->rat_req;
+        d->vari_on = d->vari_on_req;
         d->scr_on = d->scr_req;
         d->frz_on = d->frz_req;
         d->cut_on = d->cut_req;
@@ -738,6 +857,27 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
     case PD_DK_RISER:
         d->rate = d->rs_rate;
         break;
+    case PD_DK_VARI:
+        d->rate = d->vari;
+        break;
+    case PD_DK_SLICE:
+        if (d->sl_ratn) {                       /* the ratchet: the slice again every 1/16 (a beat on: 1/32) */
+            d->sl_rat_t += frames;
+            if (d->sl_ratn == 16u && d->sl_rat_t > beat * 2u)
+                d->sl_ratn = 32u;
+            if (d->sl_rat_left <= frames) {
+                const unsigned n = slice_n(d);
+                const uint32_t per = (beat * 4u) / d->sl_ratn;
+                d->sl_rat_left += per;
+                if (n)
+                    slice_fire(d, n, d->rate >= 0 ? 1 : -1, per);
+            }
+            d->sl_rat_left -= frames;
+        } else if ((d->sl_idle += frames) > beat * 2u) {   /* the wheel still for two beats: the loop again */
+            d->rate = d->motor;
+            let_go(d);
+        }
+        break;
     case PD_DK_MOTOR: {                         /* FREE: the motor winds the record up to speed, then the loop has it */
         const uint32_t ts = TORQUE_SH[d->torque & 3u];
         d->mot = ts ? d->mot + ((d->motor - d->mot) >> ts) + (d->motor > d->mot) - (d->motor < d->mot) : d->motor;
@@ -867,8 +1007,11 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
                     const uint32_t e = d->rs_off < rem ? d->rs_off : rem;
                     if (e < 48u)
                         s = (s * (int32_t)e * 683) >> 15;
-                }
-            }
+                } else if (mode == PD_DK_SLICE) {   /* a hit: 64 samples in, 64 out, then silence */
+                    const uint32_t el = d->sl_len - d->sl_left, e = el < d->sl_left ? el : d->sl_left;
+                    if (e < 64u)
+                        s = (s * (int32_t)e) >> 6;
+                }            }
             d->tame1 += ((s - d->tame1) * d->tame_k) >> 14;
             d->tame2 += ((d->tame1 - d->tame2) * d->tame_k) >> 14;
             s = (d->tame2 * fd) >> 15;
@@ -885,7 +1028,8 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
         } else if (mode == PD_DK_GRAIN) {
             d->gr_p0 = wrapq(d->gr_p0 + rate, L);
             d->gr_p1 = wrapq(d->gr_p1 + rate, L);
-            d->gr_c = wrapq(d->gr_c + (d->motor >> 2), L);   /* dreamy 1/4-speed drift across the loop */
+            if (!d->gr_still)
+                d->gr_c = wrapq(d->gr_c + (d->motor >> 2), L);   /* dreamy 1/4-speed drift across the loop */
             if (++d->gr_ph >= d->gr_len)
                 d->gr_ph = 0;
             pos = d->gr_c;
@@ -909,12 +1053,16 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
                 }
             }
             pos = wrapq(d->frz + d->frz_off, L);
+        } else if (mode == PD_DK_SLICE) {
+            if (d->sl_left) {
+                d->sl_left--;
+                pos = wrapq(pos + rate, L);
+            }
         } else {
             if (mode == PD_DK_CHOP && d->ch_left)
                 d->ch_left--;
             pos = wrapq(pos + rate, L);
-        }
-    }
+        }    }
     d->pos = pos;
     d->fader = fd;
     d->angle += (uint32_t)(d->mode == PD_DK_WAIT ? 0 : rate) * 13u * frames;   /* 33 1/3 rpm at speed */

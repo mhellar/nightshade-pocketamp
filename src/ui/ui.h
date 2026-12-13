@@ -11,7 +11,12 @@
 
 #include <stdint.h>
 
-enum { UI_PAGE_HOME, UI_PAGE_LIST, UI_PAGE_TUNER, UI_PAGES };
+enum { UI_PAGE_HOME, UI_PAGE_LIST, UI_PAGE_TUNER, UI_PAGE_WHEEL, UI_PAGES };
+/* FLYWHEEL's wheel page: the modes, and what the picture shows */
+enum { UI_W_DECK, UI_W_CLOUD, UI_W_ECHO, UI_W_MORPH, UI_W_SLICE, UI_W_MODES };
+enum { UI_WF_HOT = 1, UI_WF_LIT = 2, UI_WF_DRY = 4, UI_WF_BIPOLAR = 8 };
+#define UI_WHEEL_NEEDLE 36000u /* the needle's angle round the wheel's axle (65536 a turn, 32768 straight left,
+                                * growing clockwise): up and left, across the screen's middle */
 enum { UI_SRC_INSTRUMENT, UI_SRC_INPUT };
 enum { UI_LOOP_EMPTY, UI_LOOP_REC, UI_LOOP_PLAY, UI_LOOP_DUB, UI_LOOP_STOP };   /* as pd_looper's states */
 /* the picture on top of a list page; g[] holds its numbers (0 .. 32767 unless noted) */
@@ -99,8 +104,21 @@ typedef struct {
     uint32_t tuner_hz10;
     /* what a controller (the nanoKONTROL2, the pads) just did, over the footer on any page ("DELAY MIX 40%"); NULL: none */
     const char *toast;
+    /* FLYWHEEL (UI_PAGE_WHEEL): the words in the screen's clear left column, the picture round the wheel's axle */
+    uint8_t wmode;                     /* UI_W_* */
+    uint8_t wflags;                    /* UI_WF_*: HOT a hand on it (push held, spinning), LIT frozen / thrown / on,
+                                        * DRY bypassed, BIPOLAR the gauge from the middle */
+    const char *wlabel;                /* what the value is ("TECHNIQUE") */
+    char wvalue[12];                   /* the value ("BABY") */
+    const char *wnote;                 /* a word under it ("FROZEN"), NULL: none */
+    uint16_t wangle;                   /* the picture's turn, 65536 a turn: the wheel's own, or the record's */
+    uint16_t wphase;                   /* a running phase (the echoes' ripple, the grains' shimmer) */
+    int32_t wgauge;                    /* -32767 .. 32767 */
+    int32_t wspeed;                    /* how hard it moves now, 0 .. 255 */
+    uint8_t wslice, wnslice;           /* SLICE: the slice in hand, how many */
+    uint8_t whint_key[2];              /* two hints down the left column: UI_KEY_* and a word */
+    const char *whint[2];
 } ui_model_t;
-
 void ui_init(uint32_t palette);
 void ui_palette(uint32_t i);              /* the colours, live */
 const char *ui_palette_name(uint32_t i);

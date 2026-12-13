@@ -38,6 +38,9 @@ enum { PD_DK_OFF,      /* the loop plays, the deck is silent and its needle foll
        PD_DK_HALF,     /* half-time chopped & screwed playback */
        PD_DK_CHOP,     /* tempo-synced beat-mash / glitch slicer (jumps slices, occasional reverse/flip) */
        PD_DK_RISER,    /* accelerating pitch-climbing beat-repeat buildup */
+       PD_DK_SLICE,    /* FLYWHEEL: the loop cut at its hits, each wheel click plays the next (or, turned back, the one
+                        * before, backwards); held still for two beats it lets go */
+       PD_DK_VARI,     /* FLYWHEEL: the tape at a speed the hand sets, -2x .. +2x */
        PD_DK_MODES };
 
 /* live performance loop FX modes (beyond scratch & freeze) */
@@ -62,6 +65,17 @@ void pd_deck_loopfx(void *deck, unsigned lfx, int on);   /* hold any PD_LFX_* mo
 void pd_deck_cut(void *deck, int on);                    /* the transformer: the fader shut every other 32nd */
 void pd_deck_hamster(void *deck, int on);                /* the fader's clicks reversed */
 
+/* FLYWHEEL. SLICE: the cut points (samples, ascending, the first 0; at most PD_DECK_SLICES), set from the main loop
+ * while no slice plays; a hit moves `steps` slices on (negative: back, played backwards); the ratchet (div 16 or 32,
+ * 0 off) retriggers the slice in hand every 1/div note. VARI: the tape at `rate` (Q12, 4096 = 1x, negative
+ * backwards) while on. GRAIN still: the cloud stays where the hand leaves it (no drift). */
+#define PD_DECK_SLICES 16
+void pd_deck_slices(void *deck, const uint32_t *starts, unsigned n);
+void pd_deck_slice_hit(void *deck, int32_t steps);
+void pd_deck_ratchet(void *deck, unsigned div);
+void pd_deck_vari(void *deck, int on, int32_t rate);
+void pd_deck_grain_still(void *deck, int on);
+
 /* for drawing */
 typedef struct {
     uint8_t mode, tech, gate, hamster;
@@ -70,6 +84,7 @@ typedef struct {
     uint32_t pos, len;         /* the needle and the record, samples */
     uint32_t angle;            /* the platter's rotation, 2^32 a turn (33 1/3 rpm at speed) */
     uint32_t tech_ph;          /* where in the technique, Q16 beats */
+    uint8_t slice, nslice;     /* SLICE: the slice in hand, how many */
 } pd_deck_info;
 void pd_deck_get_info(const void *deck, pd_deck_info *info);
 

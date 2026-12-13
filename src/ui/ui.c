@@ -786,7 +786,11 @@ static uint32_t strip_sig[H / STRIP];                  /* (ui_draw's: the strips
 
 void ui_splash(const char *version)
 {
+#if defined(UI_SPLASH_FLYWHEEL) || !defined(UI_SPLASH_PENDEL)
+    static const char *const L[4] = { "FLYWHEEL", 0, "on Pendel by", "H\xFCgelton Instr." };   /* (GPL: credited) */
+#else
     static const char *const L[4] = { "Pendel", 0, "H\xFCgelton Instruments", "with community" };
+#endif
     int32_t ty = SPL_X0 + SPL_PAD - AF_M_CAP_Y;                       /* the first line's top */
     int32_t by = SPL_X0 + SPL_SQ - SPL_PAD - AF_M_CAP_H - AF_M_CAP_Y; /* the last line's top */
     uint32_t y;
@@ -831,8 +835,195 @@ static void toast(const char *t)
     cv_text_in(6, FOOT_Y + 12, W - 12, &AF_M, t, T_BG, T_THEME);
 }
 
+/* ------------------------------------------------------------ FLYWHEEL --- */
+/* The wheel page. The tall clear wheel sits on the PARAM knob, its axle off the screen's right edge; its clear band
+ * between the two rings of finger dimples sweeps across the screen's middle, and only a column at the left is out
+ * from under it. So the words go in that column, and the picture is drawn round the axle itself: rings and marks at
+ * the wheel's own radii, turned with the wheel, seen through the acrylic. Axle and radii from the photograph
+ * (IMG_3872): change UI_WHEEL_CX / CY if the wheel sits elsewhere. */
+#ifndef UI_WHEEL_CX
+#define UI_WHEEL_CX 372
+#endif
+#ifndef UI_WHEEL_CY
+#define UI_WHEEL_CY 180
+#endif
+#define WR0 146                /* the picture's band: inside the outer dimples, outside the inner ones */
+#define WR1 252
+#define WCOL 88                /* the clear column: x 0 .. WCOL */
+#define WNEEDLE UI_WHEEL_NEEDLE
+
+/* atan(z), z Q10 in -1024 .. 1024, in 1/65536 turns (|error| < 0.3 deg) */
+static int32_t atan_q(int32_t z)
+{
+    int32_t a = z < 0 ? -z : z;
+    return z * 8 - (((z * (a - 1024)) >> 10) * (2552 + ((691 * a) >> 10)) >> 10);
+}
+/* the angle round the axle of the point dx (< 0: left of it), dy, in 1/65536 turns: 32768 straight left, growing
+ * clockwise on the screen (y runs down) */
+static uint32_t wheel_angle(int32_t dx, int32_t dy)
+{
+    int32_t ax = -dx, t;
+    if (dy > -ax && dy < ax) {
+        t = (dy * 1024) / ax;
+        return (uint32_t)(32768 - atan_q(t)) & 0xFFFFu;
+    }
+    t = (ax * 1024) / (dy < 0 ? -dy : dy);           /* steeper than 45 degrees: from the vertical */
+    return (uint32_t)(dy < 0 ? 49152 - atan_q(t) : 16384 + atan_q(t)) & 0xFFFFu;}
+
+static uint16_t wheel_px(const ui_model_t *m, int32_t r, uint32_t phi)
+{
+    const uint32_t a = (phi - m->wangle) & 0xFFFFu;          /* on the wheel: turns with it */
+    const int32_t rel = (int32_t)(int16_t)(uint16_t)(phi - WNEEDLE);  /* from the needle */
+    const int hot = m->wflags & UI_WF_HOT, lit = m->wflags & UI_WF_LIT;
+    const uint16_t bed = ux_mix(T_BG, T_THEME, 7), groove = ux_mix(T_BG, T_THEME, hot ? 26 : 18);
+    uint16_t c = bed;
+    switch (m->wmode) {
+    case UI_W_DECK:
+    case UI_W_CLOUD: {
+        if ((r & 3) == 0)
+            c = groove;                                      /* the grooves */
+        if (r >= 196 && r < 244 && m->wave_n) {             /* the record: the loop's peaks round the platter */
+            uint32_t b = (a * UI_WAVE) >> 16, f = (a * UI_WAVE) & 0xFFFFu;
+            int32_t amp = (b < m->wave_n ? m->wave[b] : 0) * 46 / 255;
+            if (f > 9000u && r - 197 < amp)
+                c = m->wmode == UI_W_CLOUD && lit ? ux_mix(T_THEME, T_ACCENT, 50) : T_THEME;
+        }
+        if (m->wmode == UI_W_DECK && r < 190) {             /* the label's spokes */
+            uint32_t s = (a + 1024u) & 8191u;
+            if (s < 260u)
+                c = hot ? T_ACCENT : ux_mix(T_BG, T_THEME, 60);
+        }
+        if (m->wmode == UI_W_CLOUD && r < 194) {            /* the grains: sparks scattered round the cloud */
+            uint32_t cell = (a >> 9) * 977u + (uint32_t)(r >> 3) * 131u + (m->wphase >> 11) * 7919u;
+            cell ^= cell >> 7;
+            cell *= 2654435761u;
+            if ((cell >> 24) < (uint32_t)(lit ? 14 + m->wspeed / 4 : 4) && ((r & 7) < 3) && (a & 511u) < 200u)
+                c = lit ? T_ACCENT : ux_mix(T_BG, T_THEME, 55);
+        }
+        if (rel > -90 && rel < 90)                           /* the needle */
+            c = T_ACCENT;
+        break;
+    }
+    case UI_W_ECHO: {
+        int32_t sp = 9 + m->wgauge / 1400, k;               /* the echoes: rings out from the axle, their spacing the
+                                                             * delay time, fading as the feedback lets them */
+        int32_t d = (r - WR0 + (int32_t)(m->wphase >> 9) % sp + sp) % sp;
+        k = (r - WR0) / sp;
+        if (d < 2) {
+            int32_t fade = 100 - k * (lit ? 6 : 14);
+            c = ux_mix(bed, lit ? T_ACCENT : T_THEME, fade < 8 ? 8 : fade);
+        }
+        {   uint32_t s = (a + 512u) & 4095u;                /* the reel's spokes, with the wheel */
+            if (s < 150u && r > 160 && r < 236)
+                c = hot ? T_ACCENT : ux_mix(T_BG, T_THEME, 45);
+        }
+        break;
+    }
+    case UI_W_MORPH: {
+        const int32_t span = 5200;                           /* the gauge: an arc down the clear band */
+        if (r >= 176 && r < 214 && rel > -span && rel < span) {
+            int32_t v = rel * 32767 / span, g = m->wgauge;
+            int on = m->wflags & UI_WF_BIPOLAR ? (g >= 0 ? v >= 0 && v <= g : v < 0 && v >= g) : v <= g * 2 - 32767;
+            c = m->wflags & UI_WF_DRY ? ux_mix(T_BG, T_THEME, 14) : on ? (hot ? T_ACCENT : T_THEME) : ux_mix(T_BG, T_THEME, 16);
+            if (r < 178 || r >= 212)
+                c = ux_mix(T_BG, T_THEME, 30);
+        } else if ((r & 7) == 0 && r < 172) {
+            uint32_t s = (a + 256u) & 2047u;                 /* ticks with the wheel */
+            if (s < 120u)
+                c = ux_mix(T_BG, T_THEME, hot ? 70 : 40);
+        }
+        break;
+    }
+    case UI_W_SLICE: {
+        uint32_t n = m->wnslice ? m->wnslice : 16u, w = 65536u / n, i = a / w, f = a % w;
+        if (r >= 168 && r < 236 && f > 260u && f < w - 260u) {   /* the wedges, the one in hand at the needle */
+            if (i == m->wslice)
+                c = lit ? T_ACCENT : T_THEME;
+            else
+                c = ux_mix(T_BG, T_THEME, i & 1u ? 22 : 30);
+        }
+        if (rel > -90 && rel < 90 && r >= 160)
+            c = T_ACCENT;
+        break;
+    }
+    default:
+        break;
+    }
+    return c;
+}
+
+/* the picture: every pixel of the band right of the column, by its radius and angle round the axle */
+static void wheel_band(const ui_model_t *m)
+{
+    int32_t y0 = HEAD_H, y1 = H, y;
+    strip_rows(&y0, &y1);
+    for (y = y0; y < y1; y++) {
+        const int32_t dy = y - UI_WHEEL_CY;
+        int32_t x = WCOL, r, dx = x - UI_WHEEL_CX, r2 = dx * dx + dy * dy;
+        r = (int32_t)isqrt((uint32_t)r2);
+        for (; x < W; x++, dx++) {
+            r2 = dx * dx + dy * dy;
+            while (r > 0 && r * r > r2)                       /* the radius as x walks in: a step at most */
+                r--;
+            if (r < WR0 || r >= WR1)
+                continue;
+            cv_px[(uint32_t)(y + cv_oy) * cv_w + (uint32_t)x] = swap16(wheel_px(m, r, wheel_angle(dx, dy)));
+        }
+    }
+}
+
+static void wheel_page(const ui_model_t *m)
+{
+    static const char *const NAME[UI_W_MODES] = { "DECK", "CLOUD", "ECHO", "MORPH", "SLICE" };
+    char b[8];
+    int32_t x, i;
+    wheel_band(m);
+    /* the header, in the column: the tape's state, the tempo, the beat */
+    icon_in(4, 0, 16, HEAD_H, LOOP_IC[m->loop_state], 16, m->loop_state == UI_LOOP_EMPTY ? T_DIM : loop_colour(m->loop_state), T_BG);
+    put_u(b, (m->bpm10 + 5u) / 10u);
+    x = cv_text(24, CAP_IN(M, HEAD_H), &AF_M, b, T_TEXT) + 5;
+    for (i = 0; i < 4; i++) {
+        uint16_t c = i == m->beat ? ux_mix(T_ACCENT, T_DIM, m->beat_frac * 100 / 255) : T_RAISE;
+        cv_rrect(x + i * 6, HEAD_H / 2 - 2, 4, 4, -2, c, T_BG);
+    }
+    if (m->hold_to) {                                         /* a hold under way: where it leads */
+        cv_rect(0, HEAD_H - 3, WCOL, 2, T_RAISE);
+        cv_rect(0, HEAD_H - 3, WCOL * m->hold_frac / 255, 2, T_THEME);
+    }
+    /* the modes: five pips, the one in use lit */
+    for (i = 0; i < UI_W_MODES; i++)
+        cv_rrect(6 + i * 12, 32, 9, 4, -2, i == m->wmode ? T_THEME : T_RAISE, T_BG);
+    cv_text_fit(6, 42, &AF_M, NAME[m->wmode % UI_W_MODES], T_THEME, T_BG, WCOL - 8);
+    if (m->wlabel)
+        cv_text_fit(6, 70, &AF_S, m->wlabel, T_MID, T_BG, WCOL - 8);
+    cv_text_fit(6, 86, &AF_M, m->hold_to ? m->hold_to : m->wvalue, m->wflags & UI_WF_DRY ? T_DIM : T_TEXT, T_BG, WCOL - 6);
+    if (m->wnote)
+        cv_text_fit(6, 112, &AF_S, m->wnote, m->wflags & UI_WF_LIT ? T_ACCENT : T_MID, T_BG, WCOL - 8);
+    /* the tape, small: the loop's length and where it is */
+    if (m->loop_state != UI_LOOP_EMPTY) {
+        int32_t w = WCOL - 12, p = (int32_t)((uint32_t)m->loop_pos * (uint32_t)w >> 16);
+        for (i = 0; i < w; i++) {
+            uint32_t bn = (uint32_t)i * UI_WAVE / (uint32_t)w;
+            int32_t a = bn < m->wave_n ? m->wave[bn] * 9 / 255 : 0;
+            cv_rect(6 + i, 140 - a, 1, 2 * a + 1, i < p ? T_THEME : T_DIM);
+        }
+        cv_rect(6 + p, 128, 1, 25, loop_colour(m->loop_state));
+    } else {
+        cv_text_fit(6, 134, &AF_S, "NO LOOP", T_DIM, T_BG, WCOL - 8);
+    }
+    for (i = 0; i < 2; i++)                                    /* two hints down the column */
+        if (m->whint[i])
+            cv_key_hint(6, 166 + i * 20, KEY_KC[m->whint_key[i] % sizeof KEY_KC], m->whint[i], 1, T_BG);
+    if (m->toast && m->toast[0])
+        cv_text_fit(6, 212, &AF_S, m->toast, T_ACCENT, T_BG, WCOL - 8);
+}
+
 static void draw_screen(const ui_model_t *m)
 {
+    if (m->page == UI_PAGE_WHEEL) {
+        wheel_page(m);
+        return;
+    }
     if (m->page == UI_PAGE_LIST)
         list_page(m);
     else if (m->page == UI_PAGE_TUNER)
