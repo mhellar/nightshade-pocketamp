@@ -787,7 +787,7 @@ static uint32_t strip_sig[H / STRIP];                  /* (ui_draw's: the strips
 void ui_splash(const char *version)
 {
 #if defined(UI_SPLASH_FLYWHEEL) || !defined(UI_SPLASH_PENDEL)
-    static const char *const L[4] = { "FLYWHEEL", 0, "on Pendel by", "H\xFCgelton Instr." };   /* (GPL: credited) */
+    static const char *const L[4] = { "NIGHTSHADE", 0, "on Pendel by", "H\xFCgelton Instr." };   /* (GPL: credited) */
 #else
     static const char *const L[4] = { "Pendel", 0, "H\xFCgelton Instruments", "with community" };
 #endif
@@ -1659,22 +1659,32 @@ static void wheel_page(const ui_model_t *m)
         od_frame();
     }
     if (m->wintro) {                                          /* the ignition: the band, and the name typed in */
-        static const char WORD[] = "FLYWHEEL";
-        char t[9];
-        int32_t n = m->wintro * 9 / 140, j;
+        static const char WORD[2][6] = { "NIGHT", "SHADE" };   /* NIGHTSHADE, typed on two lines */
+        char t[6];
+        int32_t n = m->wintro * 11 / 140, j, k, y = 0, cx = 4, cy = 92;
         if (m->wlook)
             orbit_band(m);
         else
             wheel_band(m);
-        for (j = 0; j < 8 && j < n; j++)
-            t[j] = WORD[j];
-        t[j] = 0;
-        cv_text(4, 92, &AF_M, t, T_THEME);
-        if (n < 8 && (m->wintro >> 3) & 1)
-            cv_rect(4 + text_w(&AF_M, t) + 2, 92, 8, 15, T_ACCENT);   /* the cursor */
+        for (k = 0; k < 2; k++) {
+            for (j = 0; j < 5 && k * 5 + j < n; j++)
+                t[j] = WORD[k][j];
+            t[j] = 0;
+            y = 92 + k * 20;
+            if (j)
+                cv_text(4, y, &AF_M, t, T_THEME);
+            if (k * 5 + j == n || (k == 1 && n >= 10)) {
+                cx = 4 + (j ? text_w(&AF_M, t) + 2 : 0);
+                cy = y;
+            }
+            if (k * 5 + j < 5 * (k + 1))
+                break;
+        }
+        if (n < 10 && (m->wintro >> 3) & 1)
+            cv_rect(cx, cy, 8, 15, T_ACCENT);                   /* the cursor */
         if (m->wintro > 150) {
-            cv_text_on(4, 116, &AF_S, "ENGAGED", ux_mix(T_BG, T_ACCENT, (m->wintro - 150) * 100 / 105), T_BG);
-            seg_text(4, 140, 14, "00", ux_mix(T_BG, T_THEME, 60));
+            cv_text_on(4, 136, &AF_S, "ENGAGED", ux_mix(T_BG, T_ACCENT, (m->wintro - 150) * 100 / 105), T_BG);
+            seg_text(4, 160, 14, "00", ux_mix(T_BG, T_THEME, 60));
         }
         cv_rect(3, HEAD_H + 1, (WCOL - 8) * m->wintro / 255, 1, T_THEME);
         return;

@@ -62,7 +62,7 @@ PALETTES = [
     # FLYWHEEL: the orange PLA hub (IMG_3877), pushed redder because the LCD and the camera turn orange yellow
     ("ROTOR",  (14, 6, 0),      (255, 112, 0),   (255, 196, 140), RED,       (255, 236, 200)),
     # FLYWHEEL: the purple PLA hub (IMG_3879), pushed toward magenta because the LCD and the camera turn purple blue
-    ("PURPLE", (9, 3, 18),      (156, 58, 255),  (218, 198, 255), RED,       (244, 232, 255)),
+    ("PURPLE", (9, 3, 18),      (186, 118, 255),  (218, 198, 255), RED,       (244, 232, 255)),
 ]
 BW = "MONO"
 BW_GREY = (82, 82, 82)             # MONO's one mid grey (RGB565 10/20/10): DIM LINE RAISE LANE

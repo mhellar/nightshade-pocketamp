@@ -116,7 +116,7 @@ int main(int argc, char **argv)
 
     app_init(0);
     app_power(-1, 1);
-    ui_splash("FLY-dev");
+    ui_splash("NS-dev");
     shot("00_splash");
     run(600);
     shot("01a_intro");
