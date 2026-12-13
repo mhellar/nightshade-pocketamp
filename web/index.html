@@ -5,18 +5,21 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SKRATCH // WOB installer</title>
+<title>NIGHTSHADE installer</title>
 <style>
   /* the simulator's look (sim/index.html) */
-  :root { --bg: #1b1c1e; --surf: #2b2d31; --raise: #3a3d42; --theme: #e8b341; --ink: #222; --text: #e9e6df; --mid: #9a978f;
-          --accent: #e8b341; --r: 6px; --r-s: 4px; }
+  /* NIGHTSHADE: the firmware's PURPLE palette */
+  :root { --bg: #09030f; --surf: #1a1028; --raise: #2c1d42; --theme: #ba76ff; --ink: #12061f; --text: #ece2ff; --mid: #a594c0;
+          --accent: #f4e8ff; --r: 6px; --r-s: 4px; }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   body { margin: 0; background: var(--bg); color: var(--text);
          font: 400 15px/1.6 -apple-system, "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
   main { max-width: 560px; margin: 0 auto; padding: 32px 16px 48px; }
   header { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
-  h1 { font-size: 1.5rem; font-weight: 600; letter-spacing: .02em; margin: 0; }
+  h1 { font-size: 1.5rem; font-weight: 700; letter-spacing: .12em; margin: 0; color: var(--theme); }
+  .agree { display: flex; gap: 8px; align-items: flex-start; font-size: .875rem; }
+  .agree input { margin-top: 4px; accent-color: var(--theme); }
   .lang { margin-left: auto; min-height: 32px; padding: 0 12px; border: 0; border-radius: var(--r-s); background: var(--raise); color: var(--text);
           font: 500 .75rem/1 inherit; letter-spacing: .04em; cursor: pointer; }
   .card { background: var(--surf); border-radius: var(--r); padding: 16px; margin-bottom: 12px; }
@@ -46,12 +49,16 @@
 </head>
 <body>
 <main>
-  <header><h1>SKRATCH // WOB</h1><button class="lang" id="lang"></button></header>
+  <header><h1>NIGHTSHADE</h1><button class="lang" id="lang"></button></header>
   <section class="card">
   <p data-t="intro"></p>
   <p data-t="warn"></p>
   <p class="small" data-t="direct"></p>
   <p class="small" data-t="beta"></p>
+  <p class="small"><a href="https://github.com/mhellar/nightshade-pocketamp/blob/main/docs/MANUAL.md" target="_blank" rel="noopener" data-t="manual"></a> ·
+    <a href="https://github.com/mhellar/nightshade-pocketamp/blob/main/docs/CHEATSHEET.md" target="_blank" rel="noopener" data-t="cheat"></a> ·
+    <a href="https://github.com/mhellar/nightshade-pocketamp/blob/main/DISCLAIMER.md" target="_blank" rel="noopener" data-t="disclaimer"></a></p>
+  <p><label class="agree"><input type="checkbox" id="agree"><span data-t="agree"></span></label></p>
   <p><button class="primary" id="go" disabled data-t="install"></button></p>
   </section>
   <details>
@@ -64,14 +71,14 @@
   <progress id="bar" max="100" value="0"></progress>
   <p id="status" aria-live="polite"></p>
   <pre id="log"></pre>
-  <footer><p class="small">SKRATCH // WOB, a wobble bass and looper fork of Pendel: <a href="https://github.com/mhellar/wobblelooperpocketamp" target="_blank" rel="noopener">github.com/mhellar/wobblelooperpocketamp</a> (<a href="https://github.com/mhellar/wobblelooperpocketamp/blob/main/docs/MANUAL.md" target="_blank" rel="noopener">manual</a>).<br>
+  <footer><p class="small">NIGHTSHADE, a scratch-wheel looper fork of Pendel: <a href="https://github.com/mhellar/nightshade-pocketamp" target="_blank" rel="noopener">github.com/mhellar/nightshade-pocketamp</a> (<a href="https://github.com/mhellar/nightshade-pocketamp/blob/main/docs/MANUAL.md" target="_blank" rel="noopener">manual</a>, <a href="https://github.com/mhellar/nightshade-pocketamp/blob/main/DISCLAIMER.md" target="_blank" rel="noopener">disclaimer</a>).<br>
     Pendel by Leo Kuroshita (@kurogedelic), <a href="https://hugelton.com" target="_blank" rel="noopener">Hügelton Instruments</a>.
     Hardware layer: <a href="https://github.com/hugelton/pendel-bsp" target="_blank" rel="noopener">pendel-bsp</a> (MPL-2.0), a branch of
     <a href="https://github.com/hugelton/felucca-bsp" target="_blank" rel="noopener">felucca-bsp</a>; the update follows
     <a href="https://github.com/hugelton/Felucca" target="_blank" rel="noopener">Felucca</a>'s.<br>
     The package also holds three JieLi AC79 SDK files, uboot.boot, cfg_tool.bin and eq_cfg_hw.bin (JieLi Technology, Apache-2.0).
     <a href="../firmware/LICENSING.md">Licences</a>: <a href="../firmware/LICENSE">GPL-3.0</a>, <a href="../firmware/LICENSES/Apache-2.0.txt">Apache-2.0</a>, <a href="../firmware/LICENSES/">all</a>.<br>
-    M-VAVE and Pocket AMP are trademarks of their respective owners. Pendel is not affiliated with or endorsed by them.<br>
+    M-VAVE and Pocket AMP are trademarks of their respective owners. Neither Pendel nor NIGHTSHADE is affiliated with or endorsed by them.<br>
     <span data-t="license"></span> <a href="https://github.com/hugelton/Pendel" target="_blank" rel="noopener">github.com/hugelton/Pendel</a></p></footer>
 </main>
 <script type="module">
@@ -83,7 +90,7 @@ const TEXT = {
     warn: "書き込み中は USB を抜かないでください。",
     install: "インストール", other: "English",
     direct: "USB ケーブルはパソコンに直接つないでください。ハブは避けてください。",
-    beta: "不具合は GitHub で知らせてください。このカスタムファームウェアを使ったことで Pocket AMP が壊れたり不具合が起きたりしても、作者は一切の責任を負いません。自己責任でお使いください。",
+    beta: "非公式のファームウェアで、M-VAVE とは関係がありません。保証の対象外になる場合があります。不具合は GitHub で知らせてください。このカスタムファームウェアを使ったことで Pocket AMP が壊れたり不具合が起きたりしても、作者は一切の責任を負いません。自己責任でお使いください。",
     back: "M-VAVE から公式の Pocket AMP ファームウェアを取得し、未変更の Pocket AMP.fwsc を選んでください。ファイルはこのブラウザ内で確かめ、サーバーへは送りません。Pendel は設定を本体に保存しないので、戻す前に保存するものはありません。",
     officialTitle: "公式ファームウェアに戻す", officialFile: "公式の Pocket AMP.fwsc", officialGo: "公式ファームウェアに戻す",
     officialValid: "公式ファームウェアを確認しました",
@@ -104,13 +111,15 @@ const TEXT = {
     badpkg: "インストールするファイルが壊れています。ページを再読み込みしてください。",
     leave: "書き込み中です。ページを閉じないでください。",
     license: "GPL-3.0、無保証。ソース:",
+    manual: "マニュアル", cheat: "早見表", disclaimer: "免責事項",
+    agree: "免責事項を読み、自己責任でインストールすることに同意します。",
   },
   en: {
     intro: "Connect the Pocket AMP by USB. (Works in Chrome or Edge.)",
     warn: "Do not unplug the USB cable while writing.",
     install: "Install", other: "日本語",
     direct: "Connect the USB cable directly to the computer; avoid hubs.",
-    beta: "Please report problems on GitHub. The author accepts no responsibility if your Pocket AMP is damaged or misbehaves because of this custom firmware. Use it at your own risk.",
+    beta: "Unofficial firmware, not made or supported by M-VAVE. It may void your warranty. Please report problems on GitHub. The author accepts no responsibility if your Pocket AMP is damaged or misbehaves because of this custom firmware. Use it at your own risk.",
     back: "Get the official Pocket AMP firmware from M-VAVE and select the unmodified Pocket AMP.fwsc. The browser checks it locally; it is not sent to a server. Pendel keeps no settings on the unit, so there is nothing to save first.",
     officialTitle: "Return to the official firmware", officialFile: "Official Pocket AMP.fwsc", officialGo: "Return to the official firmware",
     officialValid: "Official firmware verified",
@@ -131,6 +140,8 @@ const TEXT = {
     badpkg: "The file to install is damaged. Reload the page.",
     leave: "Writing. Do not close the page.",
     license: "GPL-3.0, no warranty. Source:",
+    manual: "Manual", cheat: "Cheat sheet", disclaimer: "Disclaimer",
+    agree: "I have read the disclaimer and I install this at my own risk.",
   },
 };
 let lang = (navigator.language || "en").toLowerCase().startsWith("ja") ? "ja" : "en";
@@ -152,7 +163,7 @@ const meta = /*META*/;
 const pinned = async (b) => b.length === meta.size && await sha256hex(b) === meta.sha256;
 
 let writing = false, pkgBytes = null, image = null, official = null, fileEpoch = 0;
-const lock = (on) => { writing = on; $("go").disabled = on || !image; $("official-go").disabled = on || !official; $("official-file").disabled = on; };
+const lock = (on) => { writing = on; $("go").disabled = on || !image || !$("agree").checked; $("official-go").disabled = on || !official; $("official-file").disabled = on; };
 window.addEventListener("beforeunload", (e) => { if (writing) { e.preventDefault(); e.returnValue = t("leave"); } });
 
 (async () => {
@@ -164,7 +175,7 @@ window.addEventListener("beforeunload", (e) => { if (writing) { e.preventDefault
     if (productOf(pkg) !== meta.product || !(await pinned(pkg))) { sayK("badpkg"); return; }
     pkgBytes = pkg;
     image = logicalImage(pkg);
-    say(`SKRATCH // WOB ${meta.version}`);
+    say(`NIGHTSHADE ${meta.version}`);
     lock(false);
   } catch (e) { sayK("loadfail", e.message); }
 })();
@@ -206,7 +217,8 @@ async function run(img, product, check) {
   } finally { lock(false); }
 }
 
-$("go").addEventListener("click", () => { if (!writing && image) run(image, meta.product, () => pinned(pkgBytes)); });
+$("agree").addEventListener("change", () => lock(writing));
+$("go").addEventListener("click", () => { if (!writing && image && $("agree").checked) run(image, meta.product, () => pinned(pkgBytes)); });
 
 $("official-file").addEventListener("change", async () => {
   const epoch = ++fileEpoch, file = $("official-file").files[0];

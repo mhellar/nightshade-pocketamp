@@ -5,7 +5,7 @@
 
   index.html                  a redirect to installer/
   installer/index.html        web/index.html, self-contained (papkg.js, paota.js and the metadata inlined)
-  firmware/pendel-VER.fwsc    the package, with LICENSE, LICENSING.md and LICENSES/ (and its index; the package holds JieLi SDK
+  firmware/nightshade-VER.fwsc the package, with LICENSE, LICENSING.md and LICENSES/ (and its index; the package holds JieLi SDK
                               files under Apache-2.0, see LICENSING.md)
 
   web/make_site.py PACKAGE.fwsc VERSION OUT_DIR
@@ -47,7 +47,7 @@ def main(pkg, version, out):
     if not re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", version):
         raise SystemExit(f"make_site.py: version {version!r}: X.Y.Z or X.Y.Z-tag")
 
-    name = f"pendel-{version}.fwsc"
+    name = f"nightshade-{version}.fwsc"
     meta = {"pkg": f"../firmware/{name}", "version": version, "product": product,
             "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
     lib = "\n".join(strip_module((HERE / f).read_text()) for f in ("papkg.js", "paota.js"))
@@ -58,7 +58,7 @@ def main(pkg, version, out):
 
     (out / "installer").mkdir(parents=True, exist_ok=True)
     (out / "firmware" / "LICENSES").mkdir(parents=True, exist_ok=True)
-    for old in (out / "firmware").glob("pendel-*.fwsc"):
+    for old in (out / "firmware").glob("*.fwsc"):
         old.unlink()
     (out / "installer" / "index.html").write_text(page)
     shutil.copyfile(pkg, out / "firmware" / name)
@@ -67,9 +67,9 @@ def main(pkg, version, out):
     links = "".join(f'<li><a href="{p.name}">{p.name}</a></li>\n' for p in lic if p.parent.name == "LICENSES")
     (out / "firmware" / "LICENSES" / "index.html").write_text(      # Pages lists no folders
         f'<!doctype html>\n<meta charset="utf-8">\n<title>Pendel: licences</title>\n<ul>\n{links}</ul>\n')
-    (out / "index.html").write_text('<!doctype html>\n<meta charset="utf-8">\n<title>SKRATCH // WOB</title>\n'
+    (out / "index.html").write_text('<!doctype html>\n<meta charset="utf-8">\n<title>NIGHTSHADE</title>\n'
                                     '<meta http-equiv="refresh" content="0; url=installer/">\n'
-                                    '<a href="installer/">SKRATCH // WOB installer</a>\n')
+                                    '<a href="installer/">NIGHTSHADE installer</a>\n')
     print(f"{out}: installer for {product} ({version}), {name} {meta['sha256'][:16]}…")
 
 
