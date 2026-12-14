@@ -61,8 +61,8 @@ PALETTES = [
     ("VFD 89", (12, 7, 2),      (255, 156, 34),  (255, 200, 128), RED,       (255, 238, 196)),
     # FLYWHEEL: the orange PLA hub (IMG_3877), pushed redder because the LCD and the camera turn orange yellow
     ("ROTOR",  (14, 6, 0),      (255, 112, 0),   (255, 196, 140), RED,       (255, 236, 200)),
-    # FLYWHEEL: the purple PLA hub (IMG_3879), pushed toward magenta because the LCD and the camera turn purple blue
-    ("PURPLE", (9, 3, 18),      (186, 118, 255),  (218, 198, 255), RED,       (244, 232, 255)),
+    # NIGHTSHADE: deep radiant violet on obsidian-violet void (pushed electric/magenta to defeat LCD blue-shift, passes WCAG 4.5:1)
+    ("PURPLE", (5, 0, 14),      (216, 84, 255),   (228, 202, 255), RED,       (252, 226, 255)),
 ]
 BW = "MONO"
 BW_GREY = (82, 82, 82)             # MONO's one mid grey (RGB565 10/20/10): DIM LINE RAISE LANE

@@ -24,7 +24,8 @@ Five modes on the PARAM knob, which is meant to wear the NIGHTSHADE clear acryli
   swirl
 - **SLICE**: the loop is cut at its hits, and every click of the wheel plays the next one
 
-Plus **GRAB** (the last bar you played becomes the loop), a 7-second looper with tape wear and evolve, a demo beat,
+Plus **GRAB** (the last bar you played becomes the loop), an 8-second looper with tape wear and evolve, **bar-locked
+recording** (LOOP LEN: one tap records exactly 1 or 2 bars), **MIDI clock** over USB from your DAW, a demo beat,
 four amp models, and **USB audio** (2 in / 2 out at 44.1 kHz), so you can play music from a computer into it and
 scratch it.
 
@@ -39,7 +40,7 @@ scratch it.
 
 ```
 pip install mido python-rtmidi
-python tools/pa_install.py nightshade-1.0.0.fwsc --yes
+python tools/pa_install.py nightshade-1.1.0.fwsc --yes
 ```
 
 The `.fwsc` is on the [releases page](https://github.com/mhellar/nightshade-pocketamp/releases).
@@ -69,7 +70,7 @@ make levels                 # how loud each deck move is against the loop
 
 NIGHTSHADE's app is `src/app/flywheel.c` (its working name was FLYWHEEL). The firmware needs the JieLi pi32v2
 toolchain, built with `PENDEL_APP=src/app/flywheel.c` and
-`PENDEL_CFLAGS='-DPENDEL_UAC=1 -DUI_SPLASH_FLYWHEEL -DPENDEL_VERSION="NS-1.0"'`. The hardware layer is the
+`PENDEL_CFLAGS='-DPENDEL_UAC=1 -DPD_LOOPER_SECONDS=8 -DUI_SPLASH_FLYWHEEL -DPENDEL_VERSION="NS-1.1"'`. The hardware layer is the
 submodule [mhellar/pendel-bsp](https://github.com/mhellar/pendel-bsp) (branch `uac-int-fix`), a fork of
 [hugelton/pendel-bsp](https://github.com/hugelton/pendel-bsp) with a USB audio fix.
 

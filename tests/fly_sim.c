@@ -128,11 +128,11 @@ int main(int argc, char **argv)
     shot("01_deck_empty");
     EXPECT(app_model()->page == UI_PAGE_WHEEL && app_model()->wmode == UI_W_DECK, "not on DECK");
 
-    /* the drawer: DEMO BEAT on */
+    /* the drawer: DEMO BEAT on (row 7: AMP SKR WEAR EVOLVE DROP TEMPO LOOPLEN DEMO) */
     press(APP_K_HOME, 900);
     shot("02_drawer");
     EXPECT(app_model()->page == UI_PAGE_LIST, "the drawer did not open");
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 7; i++)
         tap(APP_K_DN);
     turn(1, 20);
     shot("03_drawer_demo");

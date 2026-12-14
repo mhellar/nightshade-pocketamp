@@ -94,7 +94,7 @@ ui: $(BUILD)/ui_render
 # FLYWHEEL (src/app/flywheel.c): the scripted session on the host, its screens (build/fly/*.png) and its sound
 FLY := src/app/flywheel.c src/ui/ui.c
 $(BUILD)/fly_sim: $(FLY) $(DSP) src/ui/gfx.c src/ui/ui.h src/app/app.h tests/fly_sim.c host/wav.c $(UI_HDR) $(BUILD)/pd_tables.h
-	$(CC) $(UI_CFLAGS) -Ihost -DUI_SPLASH_FLYWHEEL -o $@ $(FLY) $(DSP) tests/fly_sim.c host/wav.c -lm
+	$(CC) $(UI_CFLAGS) -Ihost -DPD_LOOPER_SECONDS=8 -DUI_SPLASH_FLYWHEEL -o $@ $(FLY) $(DSP) tests/fly_sim.c host/wav.c -lm
 
 fly: $(BUILD)/fly_sim
 	rm -rf $(BUILD)/fly && mkdir -p $(BUILD)/fly

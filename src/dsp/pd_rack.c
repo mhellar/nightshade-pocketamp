@@ -107,6 +107,19 @@ static void render_source(pd_engine *e, unsigned src, const int16_t *in, pd_samp
         e->buffer.dsp->process(e->buffer.state, out, out, frames);
 }
 
+/* transparent soft-knee bus limiter: bit-exact up to +-24576 (-2.5 dBFS), smooth knee to +-32767 */
+static inline int16_t soft_bus(int32_t x)
+{
+    int32_t a = x < 0 ? -x : x;
+    if (a <= 24576)
+        return (int16_t)x;
+    if (a >= 40960)
+        return (int16_t)(x < 0 ? -32767 : 32767);
+    int32_t e = a - 24576;
+    int32_t y = 24576 + e - ((e * e) >> 15);
+    return (int16_t)(x < 0 ? -y : y);
+}
+
 void pd_engine_process(pd_engine *e, const int16_t *in, int16_t *out_lr, unsigned frames)
 {
     pd_sample a[PD_BLOCK];
@@ -131,13 +144,13 @@ void pd_engine_process(pd_engine *e, const int16_t *in, int16_t *out_lr, unsigne
         pd_sample l[PD_BLOCK], r[PD_BLOCK];
         pd_punch_render(e->punch.state, a, l, r, frames);
         for (unsigned i = 0; i < frames; i++) {
-            out_lr[2 * i] = (int16_t)pd_sat16((pd_clamp(l[i], -65535, 65535) * (e->master >> 2)) >> 13);
-            out_lr[2 * i + 1] = (int16_t)pd_sat16((pd_clamp(r[i], -65535, 65535) * (e->master >> 2)) >> 13);
+            out_lr[2 * i] = soft_bus((pd_clamp(l[i], -65535, 65535) * (e->master >> 2)) >> 13);
+            out_lr[2 * i + 1] = soft_bus((pd_clamp(r[i], -65535, 65535) * (e->master >> 2)) >> 13);
         }
     } else {
         for (unsigned i = 0; i < frames; i++) {
             int32_t m = (pd_clamp(a[i], -65535, 65535) * (e->master >> 2)) >> 13;
-            out_lr[2 * i] = out_lr[2 * i + 1] = (int16_t)pd_sat16(m);
+            out_lr[2 * i] = out_lr[2 * i + 1] = soft_bus(m);
         }
     }
 

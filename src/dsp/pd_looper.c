@@ -41,6 +41,11 @@ typedef struct {
     volatile uint32_t gn, gback, grpos;
     uint32_t gsrc, gi, gel;    /* the copy: where it reads, how far, samples since asked */
     adpcm_t gdec, genc;
+    /* ARM / fixed-length quantized recording */
+    volatile uint8_t arm_req;
+    volatile uint32_t arm_len, arm_delay;
+    uint8_t armed;
+    uint32_t rec_target, arm_left;
 } looper_t;
 
 static uint32_t blocks(uint32_t sr) { return (sr * PD_LOOPER_SECONDS + PD_LOOPER_BLOCK - 1u) / PD_LOOPER_BLOCK; }
@@ -118,6 +123,8 @@ static void loop_reset(void *st)
     l->rpos = l->rbeg;
     l->renc.pred = l->renc.idx = 0;
     l->greq = l->gstate = 0;
+    l->arm_req = l->armed = 0;
+    l->rec_target = l->arm_left = 0;
     if (!l->rng)
         l->rng = 0x5EEDu;
 }
@@ -142,13 +149,23 @@ void pd_looper_press(void *st)
     looper_t *l = st;
     if (l->gstate || l->greq)
         return;                               /* (a grab under way) */
+    if (l->armed || l->arm_req) {             /* armed: second press starts recording immediately */
+        l->arm_req = l->armed = 0;
+        l->arm_left = 0;
+        l->len = l->pos = l->peak = 0;
+        l->enc.pred = l->enc.idx = 0;
+        l->state = PD_LOOP_RECORD;
+        return;
+    }
     switch (l->state) {
     case PD_LOOP_EMPTY:
         l->len = l->pos = l->peak = 0;
+        l->rec_target = 0;
         l->enc.pred = l->enc.idx = 0;
         l->state = PD_LOOP_RECORD;
         break;
     case PD_LOOP_RECORD:
+        l->rec_target = 0;
         l->len = l->pos;
         if (!l->len) {
             l->state = PD_LOOP_EMPTY;
@@ -179,6 +196,11 @@ void pd_looper_press(void *st)
 void pd_looper_stop(void *st)
 {
     looper_t *l = st;
+    if (l->armed || l->arm_req) {
+        l->arm_req = l->armed = 0;
+        l->rec_target = l->arm_left = 0;
+        return;
+    }
     if (l->state == PD_LOOP_RECORD)
         pd_looper_press(l);                   /* close the loop first, then stop it */
     if (l->state != PD_LOOP_EMPTY) {
@@ -238,7 +260,7 @@ const uint8_t *pd_looper_peek(const void *st, uint32_t *len, uint32_t *pos, uint
     const looper_t *l = st;
     *len = l->state == PD_LOOP_RECORD ? l->pos : l->len;
     *pos = l->pos;
-    *cap = l->cap;
+    *cap = (l->state == PD_LOOP_RECORD && l->rec_target && l->rec_target < l->cap) ? l->rec_target : l->cap;
     return l->peaks;
 }
 
@@ -255,6 +277,24 @@ int pd_looper_rewriting(const void *st) { return ((const looper_t *)st)->rw; }
 
 void pd_looper_roll(void *st, int on) { ((looper_t *)st)->roll = (uint8_t)(on != 0); }
 int pd_looper_grabbing(const void *st) { const looper_t *l = st; return l->greq || l->gstate; }
+
+void pd_looper_arm(void *st, uint32_t len, uint32_t delay)
+{
+    looper_t *l = st;
+    if (l->greq || l->gstate)
+        return;
+    if (len > l->cap)
+        len = l->cap;
+    l->arm_len = len;
+    l->arm_delay = delay;
+    l->arm_req = 1;
+}
+
+int pd_looper_armed(const void *st)
+{
+    const looper_t *l = st;
+    return l->arm_req || l->armed;
+}
 
 uint32_t pd_looper_roll_room(const void *st)
 {
@@ -437,6 +477,13 @@ static void loop_process(void *st, const pd_sample *in, pd_sample *out, unsigned
     if (l->gstate == 2) {
         grab_copy(l, PD_LOOPER_GRAB_RATE);
     }
+    if (l->arm_req) {
+        l->arm_req = 0;
+        l->rec_target = l->arm_len;
+        l->arm_left = l->arm_delay;
+        l->armed = 1;
+        l->target = 0;
+    }
     /* the ring rolls while the front half is free; a long loop (into the back half) wipes it */
     int rolling = l->roll && !l->gstate && l->state != PD_LOOP_RECORD && l->len <= l->rbeg;
     if (l->len > l->rbeg || (l->state == PD_LOOP_RECORD && l->pos >= l->rbeg))
@@ -445,11 +492,23 @@ static void loop_process(void *st, const pd_sample *in, pd_sample *out, unsigned
         int32_t x = in[i];
         if (l->gstate)
             l->gel++;
+        if (l->armed) {
+            if (l->arm_left == 0) {
+                l->armed = 0;
+                l->len = l->pos = l->peak = 0;
+                l->enc.pred = l->enc.idx = 0;
+                l->state = PD_LOOP_RECORD;
+                rolling = 0;
+            } else {
+                l->arm_left--;
+            }
+        }
         if (rolling)
             roll_write(l, x);
         if (l->state == PD_LOOP_RECORD) {
-            track_peak(l, encode(l, x), l->cap);
-            if (++l->pos == l->cap)           /* full: the loop closes itself */
+            uint32_t end = l->rec_target && l->rec_target < l->cap ? l->rec_target : l->cap;
+            track_peak(l, encode(l, x), end);
+            if (++l->pos >= end)              /* full or fixed-bar end: auto-close into PLAY */
                 pd_looper_press(l);
             out[i] = x;
             continue;

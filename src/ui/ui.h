@@ -14,7 +14,7 @@
 enum { UI_PAGE_HOME, UI_PAGE_LIST, UI_PAGE_TUNER, UI_PAGE_WHEEL, UI_PAGES };
 /* FLYWHEEL's wheel page: the modes, and what the picture shows */
 enum { UI_W_DECK, UI_W_CLOUD, UI_W_ECHO, UI_W_MORPH, UI_W_SLICE, UI_W_MODES };
-enum { UI_WF_HOT = 1, UI_WF_LIT = 2, UI_WF_DRY = 4, UI_WF_BIPOLAR = 8 };
+enum { UI_WF_HOT = 1, UI_WF_LIT = 2, UI_WF_DRY = 4, UI_WF_BIPOLAR = 8, UI_WF_CLK = 16, UI_WF_ARM = 32 };
 #define UI_WHEEL_NEEDLE 36000u /* the needle's angle round the wheel's axle (65536 a turn, 32768 straight left,
                                 * growing clockwise): up and left, across the screen's middle */
 enum { UI_SRC_INSTRUMENT, UI_SRC_INPUT };

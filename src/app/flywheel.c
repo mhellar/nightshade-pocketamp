@@ -64,10 +64,11 @@ static uint8_t metro_following;
 static volatile uint16_t peak_in, peak_out;
 static volatile uint32_t clock_s;           /* samples since start */
 
-/* the drawer's rows */
-enum { D_AMP, D_SKR, D_WEAR, D_EVOLVE, D_DROP, D_TEMPO, D_DEMO, D_GAIN, D_LOOK, D_COLOR, D_VERSION, D_ROWS };
-static const char *const DRAWER_LABEL[D_ROWS] = { "AMP", "SKRATCH LVL", "TAPE WEAR", "EVOLVE", "DROP", "TEMPO", "DEMO BEAT",
-                                                  "INPUT GAIN", "LOOK", "COLOR", "VERSION" };
+/* the drawer's rows (12 = UI_ROWS) */
+enum { D_AMP, D_SKR, D_WEAR, D_EVOLVE, D_DROP, D_TEMPO, D_LOOPLEN, D_DEMO, D_GAIN, D_LOOK, D_COLOR, D_VERSION, D_ROWS };
+static const char *const DRAWER_LABEL[D_ROWS] = { "AMP", "SKRATCH LVL", "TAPE WEAR", "EVOLVE", "DROP", "TEMPO",
+                                                  "LOOP LEN", "DEMO BEAT", "INPUT GAIN", "LOOK", "COLOR", "VERSION" };
+static const char *const LOOPLEN_NAME[3] = { "FREE", "1 BAR", "2 BARS" };
 static const char *const LOOK_NAME[] = { "ORBIT", "VFD 89" };
 static const char *const AMP_NAME[PD_AMP_MODELS] = { "OFF", "CLEAN", "CRUNCH", "LEAD" };
 static const char *const COLOR_NAME[] = { "PURPLE", "ROTOR", "VFD 89", "NUCLEAR", "AMBER", "ICE", "MONO" };
@@ -89,10 +90,14 @@ static struct {
     /* CLOUD */
     uint8_t frozen, grab_wait, shimmer;
     int8_t cloud_semi;
+    int32_t cloud_space;
     /* ECHO */
     int32_t echo_amt, space;
     uint8_t throw_on, settled;
     uint16_t ripple;
+    /* MIDI clock (24 PPQN) & quantized loop length (0 FREE, 1 = 1 BAR, 2 = 2 BARS) */
+    uint8_t clk_lock, clk_run, clk_tick, loop_bars;
+    uint32_t clk_last_s, clk_beat_t0, clk_bar_t0, clk_beat_s;
     /* MORPH */
     uint8_t scene, dry, full;
     int32_t morph[S_COUNT];
@@ -176,7 +181,12 @@ static int deck_ready(void)
     return (st == PD_LOOP_PLAY || st == PD_LOOP_OVERDUB || st == PD_LOOP_STOP) && !pd_looper_grabbing(eng.looper.state);
 }
 
-static uint32_t beat_len(void) { return (uint32_t)PD_FS * 600u / (fw.bpm10 ? fw.bpm10 : 1200u); }
+static uint32_t beat_len(void)
+{
+    if (fw.clk_lock && fw.clk_beat_s)
+        return fw.clk_beat_s;
+    return (uint32_t)PD_FS * 600u / (fw.bpm10 ? fw.bpm10 : 1200u);
+}
 
 static void *punch(void) { return eng.punch.dsp ? eng.punch.state : NULL; }
 static void p_on(unsigned fx, int on)
@@ -195,13 +205,22 @@ static void p_drive(unsigned fx, int32_t v)
         pd_punch_drive(punch(), fx, v);
 }
 
-/* GRAB: the last bar that came in becomes the loop (halved until that much has rolled) */
+/* GRAB: the last completed bar (aligned to MIDI clock when locked, or exact fixed-BPM bars) */
 static int grab_now(void)
 {
-    uint32_t bar = beat_len() * 4u, n;
-    for (n = bar; n >= bar / 4u && n > 0; n /= 2u)
-        if (!pd_looper_grab(eng.looper.state, n, 0))
+    uint32_t beat = beat_len(), bar = beat * 4u, want = fw.loop_bars == 2u ? bar * 2u : bar;
+    uint32_t room = pd_looper_roll_room(eng.looper.state), back = 0;
+    if (fw.clk_lock && fw.clk_beat_s && fw.clk_bar_t0) {
+        uint32_t el = clock_s - fw.clk_bar_t0;
+        if (el < bar)
+            back = el;
+    }
+    for (uint32_t n = want; n >= beat && n > 0; n /= 2u) {
+        if (back && n + back <= room && !pd_looper_grab(eng.looper.state, n, back))
             return 0;
+        if (n <= room && !pd_looper_grab(eng.looper.state, n, 0))
+            return 0;
+    }
     return -1;
 }
 
@@ -260,7 +279,7 @@ static int32_t drum_tick(void)
             drum.henv = drum.henv < 0 ? -he : he;
         }
     }
-    return s * 5 / 8;
+    return s * 7 / 16;
 }
 
 /* ------------------------------------------------------------- modes --- */
@@ -376,6 +395,10 @@ static void mode_enter(void)
         break;
     case M_CLOUD:
         node_set(&eng.deck, PD_DECK_JOG, 0);                 /* fine: 300 samples a click */
+        if (fw.cloud_space) {
+            p_amt(PD_P_REVERB, fw.cloud_space);
+            p_on(PD_P_REVERB, 1);
+        }
         break;
     case M_ECHO:
         p_amt(PD_P_ECHO, fw.echo_amt);
@@ -659,6 +682,11 @@ static void home_spin(int32_t det)
         fw.deck_semi = (int8_t)clampi(fw.deck_semi + det, -12, 12);
         deck_pitch(fw.deck_semi);
         break;
+    case M_CLOUD:
+        fw.cloud_space = clampi(fw.cloud_space + det * 900, 0, 32767);
+        p_amt(PD_P_REVERB, fw.cloud_space);
+        p_on(PD_P_REVERB, fw.cloud_space > 0);
+        break;
     case M_ECHO:
         fw.space = clampi(fw.space + det * 900, 0, 32767);
         p_amt(PD_P_REVERB, fw.space);
@@ -736,8 +764,11 @@ static void drawer_adjust(int32_t det)
         node_set(&eng.deck, PD_DECK_DROP, fw.drop ? 32767 : 0);
         break;
     case D_TEMPO:
-        if (pd_looper_state(eng.looper.state) == PD_LOOP_EMPTY)   /* (a loop sets its own) */
+        if (!fw.clk_lock && (fw.loop_bars || pd_looper_state(eng.looper.state) == PD_LOOP_EMPTY))
             fw.bpm10 = (uint32_t)clampi((int32_t)fw.bpm10 + det * 10, 600, 2000);
+        break;
+    case D_LOOPLEN:
+        fw.loop_bars = (uint8_t)clampi((int32_t)fw.loop_bars + dir, 0, 2);
         break;
     case D_DEMO:
         fw.demo = dir > 0;
@@ -773,13 +804,25 @@ static void drawer_adjust(int32_t det)
 
 static void looper_keys(uint8_t pressed, uint8_t released, uint8_t down, uint32_t now)
 {
-    if (pressed & APP_K_LOOP)                                /* VOL+: record, close, overdub, play (on the press) */
-        pd_looper_press(eng.looper.state);
+    if (pressed & APP_K_LOOP) {                              /* VOL+: record, close, overdub, play (on the press) */
+        int st = pd_looper_state(eng.looper.state);
+        if (st == PD_LOOP_EMPTY && !pd_looper_armed(eng.looper.state) && fw.loop_bars) {
+            uint32_t bar = beat_len() * 4u, target = bar * fw.loop_bars, delay = 0;
+            if (fw.clk_lock && fw.clk_beat_s && bar) {
+                uint32_t el = (clock_s - fw.clk_bar_t0) % bar;
+                delay = el < PD_BLOCK * 2u ? 0u : (bar - el);
+            }
+            pd_looper_arm(eng.looper.state, target, delay);
+            toast(delay ? "ARMED" : fw.loop_bars == 2u ? "REC 2 BARS" : "REC 1 BAR");
+        } else {
+            pd_looper_press(eng.looper.state);
+        }
+    }
     if (pressed & APP_K_STOP) {                              /* VOL-: a sounding tape stops at once */
         int st = pd_looper_state(eng.looper.state);
         k.stop_t0 = now;
         k.stop_held = 0;
-        k.stop_acted = st == PD_LOOP_RECORD || st == PD_LOOP_PLAY || st == PD_LOOP_OVERDUB;
+        k.stop_acted = pd_looper_armed(eng.looper.state) || st == PD_LOOP_RECORD || st == PD_LOOP_PLAY || st == PD_LOOP_OVERDUB;
         if (k.stop_acted)
             pd_looper_stop(eng.looper.state);
     }
@@ -925,9 +968,48 @@ void app_power(int32_t level, int usb) { mdl.batt = (uint8_t)(usb ? 4 : level < 
 
 void app_midi(uint8_t st, uint8_t d1, uint8_t d2)
 {
-    (void)st;
     (void)d1;
     (void)d2;
+    if (st == 0xFAu) {                                       /* MIDI Start: bar phase to 0 */
+        fw.clk_run = 1;
+        fw.clk_tick = 0;
+        fw.clk_beat_t0 = fw.clk_bar_t0 = fw.clk_last_s = clock_s;
+        return;
+    }
+    if (st == 0xFBu) {                                       /* MIDI Continue */
+        fw.clk_run = 1;
+        fw.clk_last_s = clock_s;
+        return;
+    }
+    if (st == 0xFCu) {                                       /* MIDI Stop */
+        fw.clk_run = 0;
+        return;
+    }
+    if (st == 0xF8u) {                                       /* MIDI Clock (24 PPQN) */
+        uint32_t now_s = clock_s;
+        if (!fw.clk_lock && (!fw.clk_last_s || now_s - fw.clk_last_s > (uint32_t)PD_FS * 2u)) {
+            fw.clk_tick = 0;
+            fw.clk_beat_t0 = fw.clk_bar_t0 = now_s;
+        }
+        fw.clk_last_s = now_s;
+        if (fw.clk_tick % 24u == 0u && fw.clk_beat_t0 && now_s > fw.clk_beat_t0) {
+            uint32_t dt = now_s - fw.clk_beat_t0;
+            if (dt >= 8824u && dt <= 52942u) {               /* 50 .. 300 BPM */
+                fw.clk_beat_s = fw.clk_beat_s ? (fw.clk_beat_s * 3u + dt) / 4u : dt;
+                fw.clk_lock = 1;
+                fw.bpm10 = (uint32_t)PD_FS * 600u / fw.clk_beat_s;
+                if (fw.bpm10 < 500u) fw.bpm10 = 500u;
+                if (fw.bpm10 > 3000u) fw.bpm10 = 3000u;
+                pd_deck_set_beat(eng.deck.state, fw.clk_beat_s);
+                if (fw.evolve)
+                    pd_looper_evolve(eng.looper.state, 1, fw.clk_beat_s / 2u);
+            }
+            fw.clk_beat_t0 = now_s;
+        }
+        if (fw.clk_tick == 0u)
+            fw.clk_bar_t0 = now_s;
+        fw.clk_tick = (uint8_t)((fw.clk_tick + 1u) % 96u);
+    }
 }
 int app_led_next(uint8_t *cc, uint8_t *val)
 {
@@ -944,7 +1026,10 @@ static void metro_block(int16_t *out, unsigned n)
     pd_sample c[PD_BLOCK];
     int st = pd_looper_state(eng.looper.state);
     uint32_t len = fw.loop_len, beats = fw.loop_beats;
-    if ((st == PD_LOOP_PLAY || st == PD_LOOP_OVERDUB) && len && beats && len / beats) {
+    if (fw.clk_lock && fw.clk_beat_s) {
+        pd_metro_follow(&metro, clock_s - fw.clk_bar_t0, fw.clk_beat_s);
+        metro_following = 1;
+    } else if ((st == PD_LOOP_PLAY || st == PD_LOOP_OVERDUB) && len && beats && len / beats) {
         uint32_t l, pos, cap;
         pd_looper_peek(eng.looper.state, &l, &pos, &cap);
         pd_metro_follow(&metro, pos, len / beats);
@@ -1039,10 +1124,11 @@ static void fill_tempo(void)
             n <<= 1;
         fw.loop_len = len;
         fw.loop_beats = n;
-        fw.bpm10 = n * 600u * PD_FS / len;
-        pd_deck_set_beat(eng.deck.state, len / n);
+        if (!fw.clk_lock && !fw.loop_bars)
+            fw.bpm10 = n * 600u * PD_FS / len;
+        pd_deck_set_beat(eng.deck.state, fw.clk_lock && fw.clk_beat_s ? fw.clk_beat_s : (fw.loop_bars ? beat_len() : len / n));
         if (fw.evolve)
-            pd_looper_evolve(eng.looper.state, 1, len / n / 2u);
+            pd_looper_evolve(eng.looper.state, 1, beat_len() / 2u);
         if (fw.mode == M_SLICE)
             slice_loop();
     }
@@ -1079,6 +1165,10 @@ static void fill_wheel(uint32_t now)
     mdl.wgauge = 0;
     if ((k.down & APP_K_SEL) || fw.speed > 2)
         mdl.wflags |= UI_WF_HOT;
+    if (fw.clk_lock)
+        mdl.wflags |= UI_WF_CLK;
+    if (pd_looper_armed(eng.looper.state))
+        mdl.wflags |= UI_WF_ARM;
     hint(0, UI_KEY_SEL, 0);
     hint(1, UI_KEY_HOME, "GRAB");
     switch (fw.mode) {
@@ -1181,7 +1271,9 @@ static void fill_wheel(uint32_t now)
     }
     if (!ready && fw.mode != M_ECHO && fw.mode != M_MORPH) {
         hint(0, UI_KEY_LOOP, "REC");
-        if (!fw.grab_wait)
+        if (pd_looper_armed(eng.looper.state))
+            mdl.wnote = "ARMED";
+        else if (!fw.grab_wait)
             mdl.wnote = "NO LOOP";
     }
 }
@@ -1215,8 +1307,9 @@ static void fill_drawer(void)
     put_s(mdl.rows[D_EVOLVE].value, fw.evolve ? "ON" : "OFF");
     mdl.rows[D_EVOLVE].kind = UI_ROW_SWITCH;
     put_s(mdl.rows[D_DROP].value, fw.drop ? "FREE" : "GRID");
-    put_s(put_u(mdl.rows[D_TEMPO].value, (fw.bpm10 + 5u) / 10u), " BPM");
-    mdl.rows[D_TEMPO].dim = pd_looper_state(eng.looper.state) != PD_LOOP_EMPTY;
+    put_s(put_u(mdl.rows[D_TEMPO].value, (fw.bpm10 + 5u) / 10u), fw.clk_lock ? " CLK" : " BPM");
+    mdl.rows[D_TEMPO].dim = fw.clk_lock || (!fw.loop_bars && pd_looper_state(eng.looper.state) != PD_LOOP_EMPTY);
+    put_s(mdl.rows[D_LOOPLEN].value, LOOPLEN_NAME[fw.loop_bars]);
     put_s(mdl.rows[D_DEMO].value, fw.demo ? "ON" : "OFF");
     mdl.rows[D_DEMO].kind = UI_ROW_SWITCH;
     {
@@ -1236,6 +1329,10 @@ static void fill_drawer(void)
 void app_frame(uint32_t now)
 {
     frame_now = now;
+    if (fw.clk_lock && clock_s - fw.clk_last_s > (uint32_t)PD_FS * 3u / 2u) {
+        fw.clk_lock = fw.clk_run = 0;
+        fw.clk_beat_s = 0;
+    }
     fill_loop();
     fill_tempo();
     {   /* a hit in the sound: the frame's peak well over its running level */
@@ -1362,7 +1459,8 @@ void app_init(uint32_t palette)
     pd_deck_boost(eng.deck.state, fw.skr_db);
     pd_looper_roll(eng.looper.state, 1);                     /* GRAB: the rolling half */
     fw.master = eng.master = 26214;
-    fw.bpm10 = 900;                                          /* the demo beat's boom bap, until a loop sets it */
+    fw.bpm10 = 900;                                          /* the demo beat's boom bap, until a loop or clock sets it */
+    fw.cloud_space = 12000;                                  /* subtle lush stereo hall in CLOUD (HOME+spin adjusts) */
     fw.echo_amt = 16000;
     fw.morph[S_DJ] = 0;
     fw.morph[S_MELT] = 18000;

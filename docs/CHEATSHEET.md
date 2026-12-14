@@ -13,7 +13,7 @@ overdub / play · **VOL−** stop (stopped: play; hold 2 s: clear) · **MASTER**
 
 **MORPH scenes:** DJ FILTER · TAPE MELT · CRYSTAL · TALK BOX · JET · CRUSH · RING MOD · WAH · SUB QUAKE · SWIRL
 
-**Drawer** (< > row, wheel = value, HOME = close): AMP · SKRATCH LVL · TAPE WEAR · EVOLVE · DROP · TEMPO · DEMO BEAT ·
+**Drawer** (< > row, wheel = value, HOME = close): AMP · SKRATCH LVL · TAPE WEAR · EVOLVE · DROP · TEMPO · LOOP LEN · DEMO BEAT ·
 INPUT GAIN · LOOK · COLOR · VERSION
 
 **No loop yet?** Drawer → DEMO BEAT on → HOME tap (GRAB) → spin.

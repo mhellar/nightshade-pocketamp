@@ -451,7 +451,7 @@ static void midi_drain(void)
     while (mi_r != mi_w) {
         uint32_t pkt = midi_in_q[mi_r % MQ], cin = pkt & 0xFu;
         mi_r++;
-        if (cin >= 0x8u && cin <= 0xEu)
+        if ((cin >= 0x8u && cin <= 0xEu) || cin == 0xFu)
             midi_count++, app_midi((uint8_t)(pkt >> 8), (uint8_t)(pkt >> 16) & 0x7Fu, (uint8_t)(pkt >> 24) & 0x7Fu);
     }
     if (midi_in_overflow)

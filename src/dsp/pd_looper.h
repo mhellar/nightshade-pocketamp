@@ -61,4 +61,9 @@ uint32_t pd_looper_roll_room(const void *state);   /* the most a grab can take n
 int pd_looper_grab(void *state, uint32_t n, uint32_t back);   /* 0, or -1: not that much rolled */
 int pd_looper_grabbing(const void *state);
 
+/* Quantized / fixed-length recording: wait `delay` samples (0 = start now), record exactly `len` samples
+ * (0 = manual close) and auto-close into PLAY on the exact sample. Calling pd_looper_stop/clear cancels arming. */
+void pd_looper_arm(void *state, uint32_t len, uint32_t delay);
+int pd_looper_armed(const void *state);
+
 #endif

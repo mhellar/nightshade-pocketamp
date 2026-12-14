@@ -962,14 +962,31 @@ static uint8_t glow[NROWS][GLOW_CELLS], glow_at[NROWS][GLOW_CELLS];
 static uint8_t glow_frame;
 static const uint8_t LV_GLOW[5] = { 0, 0, 92, 210, 255 };
 
+/* Deep Radiant Violet detector: high-blue, high-red, low-green theme (PURPLE) gets a 4-stop indigo->UV->orchid->white ramp */
+static int is_violet_theme(void)
+{
+    uint32_t r = (T_THEME >> 11) & 31u, g = (T_THEME >> 5) & 63u, b = T_THEME & 31u;
+    return b >= 24u && r >= 18u && g <= 32u;
+}
+#define V_DEEP ((uint16_t)((7u << 11) | (2u << 5) | 18u))     /* deep royal ultraviolet indigo (57, 8, 148) */
+#define V_ELEC ((uint16_t)((17u << 11) | (6u << 5) | 30u))    /* electric ultraviolet (140, 24, 246) */
+
 static uint16_t glow_lut[2][64];                             /* the glow's colours, swapped for the panel: 64 steps, and
                                                               * the same on the mesh's rows; made once a frame */
 static void glow_lut_make(void)
 {
+    int vio = is_violet_theme();
     for (uint32_t i = 0; i < 64u; i++) {
         uint32_t g = i * 255u / 63u;
-        uint16_t c = g <= 210u ? ux_mix(ux_mix(T_BG, T_THEME, 9), T_THEME, (int32_t)(g * 100u / 210u))
-                               : ux_mix(T_THEME, T_ACCENT, (int32_t)((g - 210u) * 100u / 45u));
+        uint16_t c;
+        if (vio) {
+            c = g <= 115u ? ux_mix(T_BG, V_DEEP, (int32_t)(g * 100u / 115u))
+                : g <= 210u ? ux_mix(V_DEEP, T_THEME, (int32_t)((g - 115u) * 100u / 95u))
+                            : ux_mix(T_THEME, T_ACCENT, (int32_t)((g - 210u) * 100u / 45u));
+        } else {
+            c = g <= 210u ? ux_mix(ux_mix(T_BG, T_THEME, 9), T_THEME, (int32_t)(g * 100u / 210u))
+                          : ux_mix(T_THEME, T_ACCENT, (int32_t)((g - 210u) * 100u / 45u));
+        }
         glow_lut[0][i] = swap16(c);
         glow_lut[1][i] = swap16(ux_mix(c, T_BG, 30));
     }
@@ -1249,18 +1266,29 @@ static uint32_t ob_hash(uint32_t x)
 static void orbit_frame(const ui_model_t *m)
 {
     int32_t i;
-    ob_c[OC_TRACK] = swap16(ux_mix(T_BG, T_THEME, 18));
-    ob_c[OC_LINE] = swap16(ux_mix(T_BG, T_THEME, 42));
-    ob_c[OC_NODE] = swap16(ux_mix(T_BG, T_THEME, 72));
-    ob_c[OC_LIT] = swap16(T_THEME);
-    ob_c[OC_HOT] = swap16(T_ACCENT);
-    ob_c[OC_CORE] = swap16(ux_mix(T_BG, T_THEME, 26));
-    ob_c[OC_CORE_LIT] = swap16(T_THEME);
+    int vio = is_violet_theme();
+    if (vio) {
+        ob_c[OC_TRACK] = swap16(ux_mix(T_BG, V_DEEP, 55));
+        ob_c[OC_LINE] = swap16(V_ELEC);
+        ob_c[OC_NODE] = swap16(ux_mix(V_ELEC, T_THEME, 60));
+        ob_c[OC_LIT] = swap16(T_THEME);
+        ob_c[OC_HOT] = swap16(T_ACCENT);
+        ob_c[OC_CORE] = swap16(ux_mix(T_BG, V_DEEP, 75));
+        ob_c[OC_CORE_LIT] = swap16(T_THEME);
+    } else {
+        ob_c[OC_TRACK] = swap16(ux_mix(T_BG, T_THEME, 18));
+        ob_c[OC_LINE] = swap16(ux_mix(T_BG, T_THEME, 42));
+        ob_c[OC_NODE] = swap16(ux_mix(T_BG, T_THEME, 72));
+        ob_c[OC_LIT] = swap16(T_THEME);
+        ob_c[OC_HOT] = swap16(T_ACCENT);
+        ob_c[OC_CORE] = swap16(ux_mix(T_BG, T_THEME, 26));
+        ob_c[OC_CORE_LIT] = swap16(T_THEME);
+    }
     ob_c[OC_GAUGE] = swap16(T_TEXT);
     ob_c[OC_TICK] = swap16(ux_mix(T_BG, T_TEXT, 45));
     ob_pulse = m->wpulse ? 255u : ob_pulse * 13u / 16u;      /* the halo swells on a hit */
     for (i = 0; i < 24; i++)
-        ob_haze[i] = swap16(ux_mix(T_BG, T_THEME, (24 - i) * (5 + (int32_t)ob_pulse / 18) / 24));
+        ob_haze[i] = swap16(ux_mix(T_BG, vio ? V_DEEP : T_THEME, (24 - i) * (5 + (int32_t)ob_pulse / 18) / 24));
     ob_needle_a = (WNEEDLE - m->wangle) & 0xFFFFu;
     ob_fill0 = 0;
     if (m->wmode == UI_W_DECK)
@@ -1563,10 +1591,11 @@ static void orbit_column(const ui_model_t *m)
     const uint16_t track = ux_mix(T_BG, T_THEME, 35);
     char b[12];
     int32_t x, i;
-    icon_in(3, 0, 16, HEAD_H, LOOP_IC[m->loop_state], 16, m->loop_state == UI_LOOP_EMPTY ? T_DIM : loop_colour(m->loop_state), T_BG);
+    icon_in(3, 0, 16, HEAD_H, LOOP_IC[m->loop_state], 16,
+            (m->wflags & UI_WF_ARM) ? T_REC : (m->loop_state == UI_LOOP_EMPTY ? T_DIM : loop_colour(m->loop_state)), T_BG);
     put_u(b, (m->bpm10 + 5u) / 10u);
     x = cv_text(22, 2, &AF_M, b, T_TEXT);
-    x = cv_text(x + 3, 7, &AF_S, "BPM", T_MID);
+    x = cv_text(x + 3, 7, &AF_S, (m->wflags & UI_WF_CLK) ? "CLK" : "BPM", (m->wflags & UI_WF_CLK) ? T_ACCENT : T_MID);
     for (i = 0; i < 4; i++)
         orbit_dot(x + 6 + i * 7, 12, 2, i == m->beat ? T_ACCENT : track, i == m->beat ? T_ACCENT : T_BG);
     cv_rect(3, HEAD_H + 1, WCOL - 8, 1, track);

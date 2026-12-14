@@ -168,14 +168,14 @@ typedef struct {
     /* the delay bus (ECHO, PING PONG, DUB THROW) */
     int16_t *bus;
     uint32_t bwc;
-    int32_t bpend, blp, bhp, bband, btail;
+    int32_t bpend, blp, bhp, bband, btail, binlp, behp;
     int bmode;                         /* the newest of the three: its character goes on in the tail */
     int32_t echo_cur, echo_fb;         /* FLYWHEEL: ECHO's time as it glides (Q8: a moved time bends the pitch,
                                         * as a tape echo's speed knob), and its feedback (Q15, 18022 = 0.55) */
     /* the reverb (REVERB, SHIMMER) */
     int16_t *fdn;
     uint16_t fdn_off[8], fdn_pos[8];
-    int32_t fdn_lp[8], shimfb, rtail;
+    int32_t fdn_lp[8], shimfb, rtail, rhp;
 } punch_t;
 
 static uint32_t rnd(punch_t *p)
@@ -248,6 +248,7 @@ static void punch_reset(void *state)
     p->head = -1;
     p->fade = 0;
     p->btail = p->rtail = 0;
+    p->binlp = p->behp = p->rhp = 0;
     p->bmode = PD_P_ECHO;
     p->echo_cur = 0;
     p->echo_fb = 18022;
@@ -566,7 +567,7 @@ static void tone(punch_t *p, pd_sample *x, unsigned n)
             a[i] = x[i] >> 2;
         pd_svf_process(&p->wah, a, a, n);
         for (i = 0; i < n; i++)
-            x[i] = lim(a[i]) * 6 + (x[i] >> 3);                  /* x 1.5: was -9 dB under the dry beat (test_punch) */
+            x[i] = sclip(lim(a[i]) * 5) + (x[i] >> 3);            /* soft-limited peak so resonant synths never clip */
     }
     if (on[PD_P_VOWEL]) {
         int32_t v = ps[PD_P_VOWEL] * 4, k = v >> 15, f;
@@ -579,7 +580,7 @@ static void tone(punch_t *p, pd_sample *x, unsigned n)
         pd_svf_process(&p->v1, a, a, n);
         pd_svf_process(&p->v2, b, b, n);
         for (i = 0; i < n; i++)
-            x[i] = mulq(a[i], 21299) * 7 + mulq(b[i], 16384) * 7 + (x[i] >> 4);   /* (0.65 b1 + 0.5 b2) x 1.75 + 0.06 */
+            x[i] = sclip(mulq(a[i], 21299) * 4 + mulq(b[i], 16384) * 4) + (x[i] >> 3);   /* tamed + soft-clipped formants */
     }
     if (on[PD_P_RESONATOR]) {                          /* a tuned comb, 50 .. 900 Hz */
         uint32_t d = xmap(PD_PARAM_MAX - ps[PD_P_RESONATOR], 12549u, 17080);   /* Q8 samples */
@@ -692,12 +693,15 @@ static void space(punch_t *p, pd_sample *x, pd_sample *L, pd_sample *R, unsigned
     int bus_on = on[PD_P_ECHO] || on[PD_P_PINGPONG] || on[PD_P_DUB];
     int rv_on = on[PD_P_REVERB] || on[PD_P_SHIMMER];
     /* the sends wake up clean: what an idle line still held is old */
-    if (bus_on && p->btail <= TAIL_MIN)
+    if (bus_on && p->btail <= TAIL_MIN) {
         zero16(p->bus, BUS_N);
+        p->blp = p->bhp = p->bband = p->binlp = p->behp = 0;
+    }
     if (rv_on && p->rtail <= TAIL_MIN) {
         zero16(p->fdn, FDN_TOTAL);
         for (unsigned q = 0; q < 8u; q++)
             p->fdn_lp[q] = 0;
+        p->shimfb = p->rhp = 0;
     }
     if (bus_on) {                                      /* the newest of the three sets the character */
         uint32_t best = 0;
@@ -726,22 +730,27 @@ static void space(punch_t *p, pd_sample *x, pd_sample *L, pd_sample *R, unsigned
     int32_t chdep = 80 + ((520 * ps[PD_P_CHORUS]) >> 15), flfb = (30147 * ps[PD_P_FLANGER]) >> 15;
     int32_t wide = (19661 * ps[PD_P_WIDE]) >> 15, submix = ps[PD_P_SUB];
     int32_t btail = 0, rtail = 0;
+    pd_sample sub_b[PD_BLOCK];
+    if (on[PD_P_PITCH])
+        for (i = 0; i < n; i++)
+            x[i] = shift_tick(&p->shp, x[i], SEMI_Q16[pitch]);
+    if (on[PD_P_SUB]) {
+        for (i = 0; i < n; i++)
+            sub_b[i] = shift_tick(&p->shs, x[i], 32768);
+        pd_svf_process(&p->sub, sub_b, sub_b, n);
+        for (i = 0; i < n; i++)
+            x[i] = mulq(x[i], 32767 - (submix >> 1)) + 2 * mulq(sub_b[i], (submix * 29491) >> 15);
+    }
 
     for (i = 0; i < n; i++) {
-        int32_t m = x[i], l, r;
-        if (on[PD_P_PITCH])
-            m = shift_tick(&p->shp, m, SEMI_Q16[pitch]);
-        if (on[PD_P_SUB]) {
-            pd_sample s = shift_tick(&p->shs, m, 32768);
-            pd_svf_process(&p->sub, &s, &s, 1);
-            m = mulq(m, 32767 - (submix >> 1)) + 2 * mulq(s, (submix * 29491) >> 15);   /* 1.8 x mix */
-        }
-        l = r = m;
+        int32_t m = x[i], l = m, r = m;
         if (on[PD_P_CHORUS]) {
             p->ch[p->chw++ & (CH_N - 1u)] = st16(m);
             p->lfo1 += 77881u;                                          /* 0.8 Hz */
-            int32_t a = line_tap(p->ch, CH_N - 1u, p->chw, (uint32_t)(520 + ((chdep * uni(p->lfo1)) >> 15)) << 16);
-            int32_t b = line_tap(p->ch, CH_N - 1u, p->chw, (uint32_t)(600 + ((chdep * uni(p->lfo1 + 1431655765u)) >> 15)) << 16);
+            uint32_t dch_l = (520u << 16) + (uint32_t)chdep * ((uint32_t)uni(p->lfo1) << 1);
+            uint32_t dch_r = (600u << 16) + (uint32_t)chdep * ((uint32_t)uni(p->lfo1 + 1431655765u) << 1);
+            int32_t a = line_tap(p->ch, CH_N - 1u, p->chw, dch_l);
+            int32_t b = line_tap(p->ch, CH_N - 1u, p->chw, dch_r);
             l = mulq(m, 19661) + mulq(a, 19661);
             r = mulq(m, 19661) + mulq(b, 19661);
         }
@@ -812,16 +821,23 @@ static void space(punch_t *p, pd_sample *x, pd_sample *L, pd_sample *R, unsigned
                 break;
             }
             default: {                                 /* ECHO: the time is the amount; R a hair later. The time
-                                                        * glides to it (~25 ms): turned, the echoes bend in pitch */
+                                                        * glides to it (~25 ms): turned, the echoes bend in pitch.
+                                                        * Pre-LP cuts half-rate foldback; feedback HPF keeps DUB THROW clean. */
                 if (!p->echo_cur)
                     p->echo_cur = echo_d;
                 p->echo_cur += (echo_d - p->echo_cur) >> 10;
                 const int32_t ed = p->echo_cur;
                 a = bus_tap(p, (uint32_t)ed);
                 b = bus_tap(p, (uint32_t)pd_clamp(ed + (ed >> 6), 0, 32600 << 8));
+                p->binlp = bus_on ? p->binlp + (((in - p->binlp) * 19661) >> 15) : 0;
                 p->blp += ((a - p->blp) * 13107) >> 15;
-                bus_push(p, p->echo_fb > 24000 ? sclip(in + ((lim(p->blp) >> 1) * p->echo_fb >> 14))
-                                               : in + mulq(p->blp, p->echo_fb));
+                {
+                    int32_t dh = p->blp - p->behp;
+                    p->behp += (dh + (dh > 0 ? 63 : dh < 0 ? -63 : 0)) >> 6;
+                }
+                int32_t fb = p->blp - p->behp;
+                bus_push(p, p->echo_fb > 24000 ? sclip(p->binlp + (((lim(fb) >> 1) * p->echo_fb) >> 14))
+                                               : p->binlp + mulq(fb, p->echo_fb));
                 wl += mulq(a, 22938);
                 wr += mulq(b, 22938);
                 break;
@@ -834,13 +850,18 @@ static void space(punch_t *p, pd_sample *x, pd_sample *L, pd_sample *R, unsigned
             int32_t rin = on[PD_P_REVERB] ? (l + r) >> 1 : 0;
             if (on[PD_P_SHIMMER])
                 rin += shift_tick(&p->shm, mulq(l + r, 13107) + mulq(p->shimfb, shim_fb), 131072);
+            int32_t rs = 0;
+            if (rv_on) {
+                int32_t dh = rin - p->rhp;
+                p->rhp += (dh + (dh > 0 ? 63 : dh < 0 ? -63 : 0)) >> 6;
+                rs = mulq(rin - p->rhp, 11469);        /* 0.35, subtle low-cut keeps long tails clear */
+            }
             int32_t v[8], s = 0;
             for (unsigned q = 0; q < 8u; q++) {
                 v[q] = p->fdn[p->fdn_off[q] + p->fdn_pos[q]] * 4;
                 s += v[q];
             }
             s >>= 2;                                   /* Householder 8: y = x - (2/8) sum */
-            int32_t rs = mulq(rin, 11469);             /* 0.35 */
             for (unsigned q = 0; q < 8u; q++) {
                 int32_t y = v[q] - s;
                 p->fdn_lp[q] += (((y - p->fdn_lp[q]) >> 2) * rdamp) >> 13;

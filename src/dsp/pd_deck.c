@@ -198,6 +198,8 @@ typedef struct {
     uint8_t rat_on, vari_on;
     /* the hand's moves: their level (Q12, the set and the one sounding), the speed the last block ended on */
     int32_t boost, boost_cur, rate_last;
+    int32_t last_s, sl_tail;
+    uint8_t sl_fade;
 } deck_t;
 static int32_t wrapq(int32_t p, int32_t L)
 {
@@ -339,6 +341,8 @@ static void deck_reset(void *st)
     d->len = 0;
     d->mode = PD_DK_OFF;
     d->pos = d->rate = d->rate_last = d->hand = d->fader = d->tame1 = d->tame2 = d->dcz = 0;
+    d->last_s = d->sl_tail = 0;
+    d->sl_fade = 0;
     d->tame_k = 16384;
     d->boost_cur = DK_ONE;
     d->pending = 0;
@@ -480,7 +484,8 @@ static void do_loopfx(deck_t *d, unsigned lfx, int on)
         d->pending = 0;
         switch (lfx) {
         case PD_LFX_GRAIN: {
-            uint32_t gl = 1600u + d->reach * 600u;
+            /* NIGHTSHADE CLOUD (gr_still): longer ~135 ms lush window (no 26 Hz flutter on pads) */
+            uint32_t gl = d->gr_still ? (4400u + d->reach * 500u) : (1600u + d->reach * 600u);
             if (gl > d->len)
                 gl = d->len;
             if (gl < 256u)
@@ -667,6 +672,10 @@ static void slice_fire(deck_t *d, unsigned n, int dir, uint32_t most)
     uint32_t l = b > a ? b - a : 1u;
     if (l > most)
         l = most;
+    if (d->mode == PD_DK_SLICE && d->last_s) {
+        d->sl_tail = d->last_s;
+        d->sl_fade = 32;
+    }
     d->sl_len = d->sl_left = l;
     d->sl_start = (int32_t)((dir > 0 ? a : a + l - 1u) << DK_Q);
     d->pos = d->sl_start;
@@ -968,7 +977,8 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
     int32_t rate = ramp ? d->rate - r_step * (int32_t)frames : d->rate, moved = 0;
     int32_t pos = d->pos, fd = d->fader;
     const uint32_t gr_h = mode == PD_DK_GRAIN ? (d->gr_len >> 1) : 1u;
-    const uint32_t gr_winc = mode == PD_DK_GRAIN ? (32767u / (gr_h ? gr_h : 1u)) : 0u;
+    /* Q8 step reaching exact 32767 at gr_h - 1 so w1 == 0 on p1 reset (zero grain clicks) */
+    const uint32_t gr_winc = mode == PD_DK_GRAIN ? (gr_h > 1u ? ((32767u << 8) + gr_h - 2u) / (gr_h - 1u) : (32767u << 8)) : 0u;
     for (unsigned i = 0; i < frames; i++) {
         int32_t s = 0;
         rate += r_step;
@@ -1001,10 +1011,17 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
                     d->gr_p1 = wrapq(d->gr_c + sp * DK_ONE, L);
                 }
                 /* equal power (the grains are far apart on the tape, so unrelated): sin / cos of the ramp */
-                const uint32_t u = (p0 < gr_h ? p0 : d->gr_len - 1u - p0) * gr_winc;
-                const int32_t w0 = pd_sine(u << 15), w1 = pd_sine((32767u - (u > 32767u ? 32767u : u)) << 15);
-                const int32_t s0 = rd_lerp(d, &v, d->gr_p0, d->len);
-                const int32_t s1 = rd_lerp(d, &v, d->gr_p1, d->len);
+                uint32_t u = ((p0 < gr_h ? p0 : d->gr_len - 1u - p0) * gr_winc) >> 8;
+                if (u > 32767u)
+                    u = 32767u;
+                const int32_t w0 = pd_sine(u << 15), w1 = pd_sine((32767u - u) << 15);
+                int32_t s0 = rd_lerp(d, &v, d->gr_p0, d->len);
+                int32_t s1 = rd_lerp(d, &v, d->gr_p1, d->len);
+                if (rate > DK_ONE) {            /* 2-tap anti-alias when CLOUD is pitched up (+1..+12 st) */
+                    const int32_t half = rate >> 1;
+                    s0 = (s0 + rd_lerp(d, &v, wrapq(d->gr_p0 - half, L), d->len)) >> 1;
+                    s1 = (s1 + rd_lerp(d, &v, wrapq(d->gr_p1 - half, L), d->len)) >> 1;
+                }
                 s = ((s0 * w0) + (s1 * w1)) >> 15;
             } else {
                 const uint32_t ip = (uint32_t)(pos >> DK_Q);
@@ -1058,7 +1075,12 @@ static void deck_process(void *st, const pd_sample *in, pd_sample *out, unsigned
                     const uint32_t el = d->sl_len - d->sl_left, e = el < d->sl_left ? el : d->sl_left;
                     if (e < 64u)
                         s = (s * (int32_t)e) >> 6;
+                    if (d->sl_fade) {
+                        s += (d->sl_tail * (int32_t)d->sl_fade) >> 5;
+                        d->sl_fade--;
+                    }
                 }            }
+            d->last_s = s;
             d->tame1 += ((s - d->tame1) * d->tame_k) >> 14;
             d->tame2 += ((d->tame1 - d->tame2) * d->tame_k) >> 14;
             s = (d->tame2 * fd) >> 15;

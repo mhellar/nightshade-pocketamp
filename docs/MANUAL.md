@@ -49,7 +49,7 @@ to carry on.
 
 ```
 pip install mido python-rtmidi
-python tools/pa_install.py nightshade-1.0.0.fwsc --yes
+python tools/pa_install.py nightshade-1.1.0.fwsc --yes
 ```
 
 Get the `.fwsc` file from the [releases page](https://github.com/mhellar/nightshade-pocketamp/releases).
@@ -99,8 +99,12 @@ Swap the demo beat for anything: your guitar, a phone on the input, or music fro
 
 Two ways to get a loop:
 - **GRAB** (HOME tap) takes the last bar of whatever is coming in. GRAB uses the drawer's TEMPO to decide how long a
-  bar is, so set TEMPO to the music first. A recorded loop sets the tempo for you.
-- **Record** with VOL+: press to start, press again to close the loop. Loops can be up to 7 seconds long.
+  bar is, so set TEMPO to the music first, or send MIDI clock (below) and it takes the last bar on the beat.
+  A recorded loop sets the tempo for you.
+- **Record** with VOL+. With LOOP LEN on FREE (the default): press to start, press again to close the loop. With
+  LOOP LEN on **1 BAR** or **2 BARS**: tap VOL+ once and it records exactly that many bars at the TEMPO and closes
+  the loop itself, so your timing doesn't have to be tight. With MIDI clock it waits for the next downbeat
+  (the screen says ARMED). Loops can be up to 8 seconds long.
 
 ## The five modes
 
@@ -179,7 +183,8 @@ Hold **HOME** to open it. **< >** picks a row, the wheel changes it, and **HOME*
 | TAPE WEAR | The loop wears out like old tape each time it goes round |
 | EVOLVE | The loop rearranges its own pieces as it plays |
 | DROP | After a scratch: GRID (back on the beat) or FREE (from where you left the record) |
-| TEMPO | 60–200 BPM, used by GRAB and the demo beat. Only while there's no loop; a loop sets its own |
+| TEMPO | 60–200 BPM, used by GRAB, LOOP LEN and the demo beat. Shows **CLK** when MIDI clock is setting it |
+| LOOP LEN | FREE (press VOL+ to start and to stop), 1 BAR or 2 BARS (one tap records exactly that, on the beat) |
 | DEMO BEAT | A boom-bap beat mixed into the input, to grab and scratch |
 | INPUT GAIN | Input level, 0.2x to 8.0x |
 | LOOK | ORBIT (op-art radial) or VFD 89 (amber car-stereo display) |
@@ -210,6 +215,17 @@ Hits in the sound send a shockwave out from the centre.
 Keep knives and screwdrivers away from the Pocket AMP's panel and screen. If the hub is too tight or too loose,
 contact the seller before forcing it.
 
+## Sync to a DAW: MIDI clock
+
+Plugged into a computer over USB, NIGHTSHADE follows **MIDI clock** from your DAW (Bitwig, Ableton, Logic, Reaper and
+others). Turn on clock output to the Pocket AMP's MIDI port in your DAW and press play: TEMPO shows the DAW's BPM with
+**CLK**, GRAB takes the last bar on the beat, and with LOOP LEN on 1 BAR or 2 BARS a tap of VOL+ records from the next
+downbeat. Start, Stop and Continue are followed too. When the clock stops for more than a moment, TEMPO goes back to
+the drawer's setting.
+
+Clock comes in over **USB only**. The Pocket AMP has no MIDI DIN socket, so a hardware synth needs a computer (or
+a USB MIDI host box) in between.
+
 ## Troubleshooting
 
 | Problem | Try |
@@ -219,7 +235,9 @@ contact the seller before forcing it.
 | The browser never asked about MIDI | Allow MIDI in the site settings (the icon in the address bar) |
 | The install stopped | Reload the page and press Install again. It picks up where it left off |
 | GRAB says NOTHING YET | Nothing has come in yet. Play something, or switch on DEMO BEAT |
-| GRAB cuts the bar in the wrong place | Set TEMPO in the drawer to the music's tempo |
+| GRAB cuts the bar in the wrong place | Set TEMPO in the drawer to the music's tempo, or send MIDI clock from your DAW |
+| TEMPO doesn't show CLK | Turn on MIDI clock output to the Pocket AMP in your DAW, and press play |
+| VOL+ says ARMED and waits | MIDI clock is on with LOOP LEN 1 or 2 BARS: it starts on the next downbeat |
 | Scratches too loud or too quiet | SKRATCH LVL in the drawer |
 | No sound | Turn the MASTER knob up; check INPUT GAIN; check the loop isn't stopped (VOL−) |
 
@@ -227,10 +245,11 @@ Found a bug? Open an issue: [github.com/mhellar/nightshade-pocketamp/issues](htt
 
 ## Specs
 
-- 44.1 kHz audio, mono loop (4-bit ADPCM), up to 7 seconds
+- 44.1 kHz audio, mono loop (4-bit ADPCM), up to 8 seconds
 - 5 wheel modes, 18 scratch techniques, 10 MORPH scenes, tape echo and reverb
 - 4 amp models (with OFF)
 - USB audio, 2 in / 2 out
+- MIDI clock in over USB (24 PPQN, Start / Stop / Continue)
 - 7 colour palettes, 2 screen looks
 
 ---

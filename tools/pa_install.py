@@ -210,13 +210,19 @@ class MidoBackend:
         return MidoLink(self, in_name, out_name)
 
 
-def pair_output(name, outs):
+def pair_output(name, outs, ins=None):
+    base = re.sub(r"\s+\d+$", "", name)     # Windows numbers each port (and Microsoft GS Synth shifts OUT indices)
+    same_out = [o for o in outs if re.sub(r"\s+\d+$", "", o) == base]
+    if ins and len(same_out) > 1:
+        same_in = [i for i in ins if re.sub(r"\s+\d+$", "", i) == base]
+        if name in same_in:
+            idx = same_in.index(name)
+            if idx < len(same_out):
+                return same_out[idx]
+    if len(same_out) == 1:
+        return same_out[0]
     if name in outs:
         return name
-    base = re.sub(r"\s+\d+$", "", name)     # Windows numbers each port
-    same = [o for o in outs if re.sub(r"\s+\d+$", "", o) == base]
-    if len(same) == 1:
-        return same[0]
     return outs[0] if len(outs) == 1 else None
 
 
@@ -259,9 +265,10 @@ class Updater:
 
     def find(self, want=None, only_port=True):
         """the first matching port that answers the handshake (and want(identity))"""
+        ins = self.backend.input_names()
         outs = self.backend.output_names()
         for name in self.candidates(only_port):
-            out = pair_output(name, outs)
+            out = pair_output(name, outs, ins)
             if not out:
                 continue
             try:
